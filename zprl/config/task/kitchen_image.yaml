@@ -1,0 +1,95 @@
+name: kitchen_image
+dataset_root: data_local/kitchen
+camera: default
+lang_model: clip
+
+language:
+  embedding_dir: ${task.dataset_root}/language_embeddings
+  presets:
+    clip:
+      model_id: openai/clip-vit-base-patch32
+      revision: 3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268
+      embedding_dim: 512
+
+tasks:
+  # task_id is the embedding row index; keep IDs stable when reordering YAML.
+  kitchen_knob1_on-v3:
+    task_id: 0
+    instruction: Turn on the first stove knob.
+  kitchen_light_on-v3:
+    task_id: 1
+    instruction: Turn on the light.
+  kitchen_sdoor_open-v3:
+    task_id: 2
+    instruction: Open the sliding cabinet door.
+  kitchen_ldoor_open-v3:
+    task_id: 3
+    instruction: Open the left cabinet door.
+  kitchen_micro_open-v3:
+    task_id: 4
+    instruction: Open the microwave door.
+
+# Counts are per task; validation does not reduce the training budget.
+num_train_demos_per_task: 50 # 25 / 50
+num_val_demos_per_task: 2
+split_seed: 0
+subset_seed: 0
+# Dataset contract: reserve validation with split_seed, then randomly permute
+# the remaining episodes with subset_seed and take a prefix without replacement.
+# With fixed seeds, the 25-demo subset is contained in the 50-demo subset.
+
+shape_meta:
+  obs:
+    image:
+      shape: [3, 256, 256]
+      type: rgb
+    robot_qpos:
+      shape: [9]
+      type: low_dim
+    lang_emb:
+      # Read D from the selected embedding cache when loading the dataset.
+      # The resolved shape must reach policy/obs_encoder before instantiation.
+      shape: [null]
+      type: low_dim
+  action:
+    shape: [9]
+
+action_mse_groups: {}
+
+env_runner:
+  _target_: zprl.env_runner.kitchen_image_runner.KitchenImageRunner
+  shape_meta: ${task.shape_meta}
+  tasks: ${task.tasks}
+  dataset_root: ${task.dataset_root}
+  lang_model: ${task.lang_model}
+  embedding_dir: ${task.language.embedding_dir}
+  camera: ${task.camera}
+  n_envs: 25
+  n_test: 50
+  test_start_seed: 10000
+  max_steps: 75
+  # Cumulative solved control steps; need not be consecutive.
+  success_required_steps: 5
+  render_device_id: null
+  n_obs_steps: ${n_obs_steps}
+  n_action_steps: ${n_action_steps}
+  tqdm_interval_sec: 1.0
+
+dataset:
+  _target_: zprl.dataset.kitchen_image_dataset.KitchenImageDataset
+  shape_meta: ${task.shape_meta}
+  dataset_root: ${task.dataset_root}
+  camera: ${task.camera}
+  tasks: ${task.tasks}
+  lang_model: ${task.lang_model}
+  embedding_dir: ${task.language.embedding_dir}
+  num_train_demos_per_task: ${task.num_train_demos_per_task}
+  num_val_demos_per_task: ${task.num_val_demos_per_task}
+  split_seed: ${task.split_seed}
+  subset_seed: ${task.subset_seed}
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1+${n_latency_steps}'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  n_obs_steps: ${dataset_obs_steps}
+  # Full replay cache shared across sampling seeds, budgets and language models.
+  cache_dir: data_local/kitchen

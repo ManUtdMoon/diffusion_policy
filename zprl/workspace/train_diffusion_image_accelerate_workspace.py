@@ -29,6 +29,7 @@ from zprl.common.action_mse_util import U, action_mse_per_sample, action_mse_qua
 from zprl.common.checkpoint_util import TopKCheckpointManager
 from zprl.common.json_logger import JsonLogger
 from zprl.common.training_budget import configure_training_budget
+from zprl.common.task_language import resolve_task_language_shape
 from zprl.common.pytorch_util import dict_apply
 from zprl.dataset.base_dataset import BaseImageDataset
 from zprl.env_runner.base_image_runner import BaseImageRunner
@@ -133,6 +134,8 @@ class TrainDiffusionImageAccelerateWorkspace(BaseWorkspace):
 
     def __init__(self, cfg: OmegaConf, output_dir=None):
         super().__init__(cfg, output_dir=output_dir)
+
+        resolve_task_language_shape(cfg)
 
         seed = cfg.training.seed
         torch.manual_seed(seed)
