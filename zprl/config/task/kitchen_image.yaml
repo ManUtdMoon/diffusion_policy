@@ -1,6 +1,6 @@
 name: kitchen_image
 dataset_root: data_local/kitchen
-camera: default
+camera: left_cap2
 lang_model: clip
 
 language:
@@ -30,7 +30,7 @@ tasks:
     instruction: Open the microwave door.
 
 # Counts are per task; validation does not reduce the training budget.
-num_train_demos_per_task: 50 # 25 / 50
+num_train_demos_per_task: 25 # 25 / 50
 num_val_demos_per_task: 2
 split_seed: 0
 subset_seed: 0
@@ -53,6 +53,8 @@ shape_meta:
       type: low_dim
   action:
     shape: [9]
+    # Fixed interface metadata for checkpoint validation, not a mode selector.
+    representation: absolute_joint_position
 
 action_mse_groups: {}
 

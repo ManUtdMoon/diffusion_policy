@@ -1,4 +1,5 @@
 import copy
+from fractions import Fraction
 from pathlib import Path
 
 import gym
@@ -9,17 +10,29 @@ from omegaconf import OmegaConf
 
 from zprl.common.pytorch_util import dict_apply
 from zprl.common.task_language import load_task_language
-from zprl.env.kitchen.kitchen_image_wrapper import KitchenImageWrapper
+from zprl.env.kitchen.kitchen_image_wrapper import KitchenImageWrapper, kitchen_action_space
 from zprl.env_runner.base_image_runner import BaseImageRunner
 from zprl.gym_util.async_vector_env import AsyncVectorEnv
 from zprl.gym_util.multistep_wrapper import MultiStepWrapper
+from zprl.gym_util.video_recording_wrapper import VideoRecordingWrapper
 from zprl.policy.base_image_policy import BaseImagePolicy
+from zprl.real_world.video_recorder import VideoRecorder
 
 
 class _KitchenEvalEnv(MultiStepWrapper):
     """Defer automatic resets until the runner schedules the next batch."""
-    def set_episode(self, task_id, seed):
+    def set_episode(self, task_id, seed, video_path=None):
+        if isinstance(self.env, VideoRecordingWrapper):
+            self.env.file_path = video_path
         self.reset_kwargs = dict(task_id=task_id, seed=seed)
+
+    def finish_video(self):
+        if isinstance(self.env, VideoRecordingWrapper):
+            self.env.video_recoder.stop()
+
+    def close(self):
+        self.finish_video()
+        super().close()
 
     def reset(self):
         # AsyncVectorEnv also calls reset after done. Only a scheduled reset
@@ -48,6 +61,8 @@ class KitchenImageRunner(BaseImageRunner):
             n_obs_steps=1,
             n_action_steps=5,
             tqdm_interval_sec=5.0,
+            record_video=False,
+            n_vis=5,
         ):
         super().__init__(output_dir)
         assert n_test % n_envs == 0
@@ -68,6 +83,12 @@ class KitchenImageRunner(BaseImageRunner):
         self.n_obs_steps = n_obs_steps
         self.n_action_steps = n_action_steps
         self.tqdm_interval_sec = tqdm_interval_sec
+        self.record_video = record_video
+        self.n_vis = n_vis
+        self.last_results = []
+        self.video_dir = Path(output_dir).resolve() / 'media'
+        if record_video:
+            self.video_dir.mkdir(parents=True, exist_ok=True)
         env_kwargs = dict(shape_meta=shape_meta, tasks=self.tasks,
                           dataset_root=dataset_root, lang_model=lang_model,
                           embedding_dir=embedding_dir, camera=camera,
@@ -75,15 +96,19 @@ class KitchenImageRunner(BaseImageRunner):
                           render_device_id=render_device_id)
 
         def env_fn():
+            env = KitchenImageWrapper(**env_kwargs)
+            if record_video:
+                env = VideoRecordingWrapper(env, VideoRecorder.create_h264(
+                    fps=Fraction(25, 2), thread_type='FRAME', thread_count=1))
             return _KitchenEvalEnv(
-                KitchenImageWrapper(**env_kwargs),
+                env,
                 n_obs_steps=n_obs_steps,
                 n_action_steps=n_action_steps)
 
         def dummy_env_fn():
             # Declare spaces without creating a MuJoCo/EGL context in the parent.
             env = gym.Env()
-            env.action_space = gym.spaces.Box(-1, 1, shape=(9,), dtype=np.float32)
+            env.action_space = kitchen_action_space()
             env.observation_space = gym.spaces.Dict({
                 key: gym.spaces.Box(0 if key == 'image' else -np.inf,
                                     1 if key == 'image' else np.inf,
@@ -97,6 +122,7 @@ class KitchenImageRunner(BaseImageRunner):
 
     def run(self, policy: BaseImagePolicy):
         log_data = dict()
+        self.last_results = []
         total_successes = 0
         for task_name, task in self.tasks.items():
             task_successes = 0
@@ -104,8 +130,12 @@ class KitchenImageRunner(BaseImageRunner):
                            mininterval=self.tqdm_interval_sec) as progress:
                 for start in range(0, self.n_test, self.n_envs):
                     seeds = self.test_start_seed + start + np.arange(self.n_envs)
-                    self.env.call_each('set_episode', kwargs_list=[
-                        dict(task_id=task['task_id'], seed=int(seed)) for seed in seeds])
+                    episodes = [dict(task_id=task['task_id'], seed=int(seed)) for seed in seeds]
+                    for index, episode in enumerate(episodes):
+                        if self.record_video and start + index < self.n_vis:
+                            episode['video_path'] = str(self.video_dir / (
+                                f'{task_name}_seed_{episode["seed"]}.mp4'))
+                    self.env.call_each('set_episode', kwargs_list=episodes)
                     obs = self.env.reset()
                     policy.reset()
                     done = False
@@ -119,6 +149,14 @@ class KitchenImageRunner(BaseImageRunner):
                         obs, _, dones, infos = self.env.step(action)
                         done = bool(np.all(dones))
                     task_successes += sum(bool(info['episode_success'][-1]) for info in infos)
+                    for episode, info in zip(episodes, infos):
+                        result = dict(task_name=task_name, **episode,
+                                      success=bool(info['episode_success'][-1]))
+                        if 'solved_steps' in info:
+                            result['solved_steps'] = int(info['solved_steps'][-1])
+                        self.last_results.append(result)
+                    if self.record_video:
+                        self.env.call('finish_video')
                     progress.update(self.n_envs)
             log_data[f'test/{task_name}_sr'] = task_successes / self.n_test
             total_successes += task_successes

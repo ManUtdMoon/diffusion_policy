@@ -14,6 +14,15 @@ from zprl.common.task_language import load_task_language
 ID_MAP = {0: 1, 1: 0, 2: 2, 3: 3}
 
 
+def kitchen_action_space():
+    # Franka Kitchen position actuator limits. Checked against the installed
+    # model below; also available to the runner without importing MuJoCo/EGL.
+    return spaces.Box(
+        np.array([-2.9671, -1.8326, -2.9671, -3.1416, -2.9671, -1.66, -2.9671, 0., 0.]),
+        np.array([2.9671, 1.8326, 2.9671, 0., 2.9671, 2.1817, 2.9671, .04, .04]),
+        dtype=np.float32)
+
+
 def resolve_render_device_id(render_device_id=None):
     if render_device_id is None:
         render_device_id = os.environ.get('MUJOCO_EGL_DEVICE_ID', '0')
@@ -49,7 +58,7 @@ class KitchenImageWrapper(gym.Env):
         obs_meta = self.shape_meta['obs']
         obs_meta['lang_emb']['shape'] = [self.language_manifest['embedding_dim']]
         self.height, self.width = obs_meta['image']['shape'][1:]
-        self.action_space = spaces.Box(-1, 1, shape=(9,), dtype=np.float32)
+        self.action_space = kitchen_action_space()
         self.observation_space = spaces.Dict({
             key: spaces.Box(0 if key == 'image' else -np.inf,
                             1 if key == 'image' else np.inf,
@@ -66,8 +75,14 @@ class KitchenImageWrapper(gym.Env):
                  for task_id, name in self.task_names.items()}
         spec = copy.deepcopy(specs[self.task_ids[0]])
         spec.max_episode_steps = self.max_steps
-        self.env = spec.make()
+        self.env = spec.make(act_mode='pos', normalize_act=False)
         native = self.env.unwrapped
+        bounds = native.sim.model.actuator_ctrlrange
+        if (not np.array_equal(self.action_space.low, bounds[:, 0].astype(np.float32))
+                or not np.array_equal(self.action_space.high, bounds[:, 1].astype(np.float32))):
+            raise ValueError('Installed Kitchen actuator limits differ from the declared action space')
+        # Preserve XML limit precision before the native position controller.
+        native.action_space = spaces.Box(bounds[:, 0], bounds[:, 1], dtype=np.float64)
         self.task_templates = dict()
         for task_id, task_spec in specs.items():
             kwargs = task_spec._kwargs
@@ -87,6 +102,10 @@ class KitchenImageWrapper(gym.Env):
         native.sim.reset()
         native.sim.data.qpos[:] = native.sim.model.key_qpos[1]
         native.sim.forward()
+        # The XML defaults to a 2560x1920 multisampled framebuffer per worker.
+        # Allocate only the policy image size before creating GPU resources.
+        native.sim.model.vis.global_.offwidth = self.width
+        native.sim.model.vis.global_.offheight = self.height
         MjRenderContextOffscreen(native.sim, device_id=self.egl_device_id)
         self.task_id = None
         self.render_cache = None
@@ -131,8 +150,12 @@ class KitchenImageWrapper(gym.Env):
                     lang_emb=self.language_embeddings[self.task_id].copy())
 
     def step(self, action):
-        action = np.asarray(action, dtype=np.float32)
-        raw_obs, _, done, raw_info = self.env.step(np.clip(action, -1, 1))
+        # Policy outputs physical joint targets after action unnormalization.
+        # Keep controller arithmetic in the simulator's float64 precision.
+        action = np.asarray(action, dtype=np.float64)
+        if action.shape != (9,) or not np.isfinite(action).all():
+            raise ValueError('Expected nine finite absolute joint position targets')
+        raw_obs, _, done, raw_info = self.env.step(action)
         obs = self.get_observation(raw_obs)
         self.elapsed_steps += 1
         solved = bool(raw_info['solved'])

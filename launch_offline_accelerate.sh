@@ -18,5 +18,5 @@ accelerate launch \
   train.py \
   --config-name=train_diffusion_image_accelerate_workspace \
   task=kitchen_image \
-  exp_name=dit-cov_rel-demo50 \
+  exp_name=dit-left-abs \
   training.seed=10

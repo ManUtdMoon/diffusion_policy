@@ -71,7 +71,7 @@ class KitchenImageDataset(BaseImageDataset):
         cache_key = hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()[:16]
         cache_dir = Path(cache_dir).expanduser()
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_path = cache_dir / f'{camera}-{cache_key}.zarr'
+        cache_path = cache_dir / f'{camera}-abs-{cache_key}.zarr'
         with FileLock(str(cache_path) + '.lock'):
             if not cache_path.exists():
                 with tempfile.TemporaryDirectory(prefix='.kitchen-', dir=cache_dir) as temp:
@@ -169,9 +169,10 @@ class KitchenImageDataset(BaseImageDataset):
             normalizer = LinearNormalizer()
             stat = array_to_stats(self._episode_data('robot_qpos', self.train_mask))
             normalizer['robot_qpos'] = get_range_normalizer_from_stat(stat)
-            # Targets are clipped to the original environment's [-1, 1] action
-            # space when read, so no additional action rescaling is needed.
-            normalizer['action'] = SingleFieldLinearNormalizer.create_identity()
+            # Physical joint targets (seven angles and two finger positions).
+            # Validation must share the selected training episodes' statistics.
+            stat = array_to_stats(self._episode_data('action', self.train_mask))
+            normalizer['action'] = get_range_normalizer_from_stat(stat)
             normalizer['image'] = get_image_range_normalizer()
             normalizer['lang_emb'] = SingleFieldLinearNormalizer.create_identity()
             self._normalizer = normalizer
@@ -179,7 +180,7 @@ class KitchenImageDataset(BaseImageDataset):
 
     def get_all_actions(self) -> torch.Tensor:
         actions = self._episode_data('action', self.episode_mask)
-        return torch.from_numpy(np.clip(actions, -1., 1.))
+        return torch.from_numpy(actions)
 
     def __len__(self):
         return len(self.sampler)
@@ -196,11 +197,7 @@ class KitchenImageDataset(BaseImageDataset):
         embedding = self.language_embeddings[self.episode_task_ids[episode_idx]]
         obs_dict['lang_emb'] = np.broadcast_to(
             embedding, (len(obs_dict['image']), len(embedding))).copy()
-        # RoboHive v0.0.5 MujocoEnv.step clips normalized velocity commands to
-        # [-1, 1]. The demonstrations store pre-clip policy outputs; learn the
-        # executed commands while preserving those raw values in the Zarr cache.
-        # https://github.com/vikashplus/robohive/blob/v0.0.5/mj_envs/envs/env_base.py#L116
-        actions = np.clip(data['action'], -1., 1.).astype(np.float32)
+        actions = data['action'].astype(np.float32)
         return {
             'obs': dict_apply(obs_dict, torch.from_numpy),
             'action': torch.from_numpy(actions)
@@ -210,11 +207,12 @@ class KitchenImageDataset(BaseImageDataset):
 def _source_metadata(dataset_root, camera, tasks, image_shape):
     sources = []
     for name, task in tasks.items():
-        path = (dataset_root / camera / f'{name}.pickle').resolve()
+        path = (dataset_root / camera / f'{name}_abs.pickle').resolve()
         stat = path.stat()
         sources.append(dict(task_name=name, task_id=task['task_id'],
                             path=str(path), size=stat.st_size, mtime_ns=stat.st_mtime_ns))
-    return dict(schema_version=1, camera=camera, image_shape=list(image_shape), sources=sources)
+    return dict(schema_version=2, action_representation='absolute_joint_position',
+                camera=camera, image_shape=list(image_shape), sources=sources)
 
 
 def convert_kitchen_to_replay(cache_path, source_metadata):

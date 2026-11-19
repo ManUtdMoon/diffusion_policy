@@ -11,7 +11,7 @@ import numpy as np
 from omegaconf import OmegaConf
 
 from zprl.env.kitchen.kitchen_image_wrapper import (
-    KitchenEarlyStopWrapper, KitchenImageWrapper, resolve_render_device_id)
+    KitchenEarlyStopWrapper, KitchenImageWrapper, kitchen_action_space, resolve_render_device_id)
 from zprl.gym_util.multistep_wrapper import MultiStepWrapper
 
 
@@ -39,7 +39,7 @@ def make_fake_wrapper(solved, threshold=6, max_steps=75):
     env = KitchenImageWrapper.__new__(KitchenImageWrapper)
     env.env = FakeKitchen(solved, max_steps)
     env.success_required_steps = threshold
-    env.action_space = gym.spaces.Box(-1, 1, shape=(9,), dtype=np.float32)
+    env.action_space = kitchen_action_space()
     env.observation_space = gym.spaces.Box(-np.inf, np.inf, shape=(9,), dtype=np.float32)
     env.get_observation = lambda obs: obs
 
@@ -76,13 +76,23 @@ class KitchenWrapperTest(unittest.TestCase):
             self.assertFalse(done)
             self.assertEqual(info['task_reward'], reward)
             self.assertEqual(info['episode_success'], reward == 1)
-            np.testing.assert_array_equal(env.env.last_action, np.ones(9))
+            np.testing.assert_array_equal(env.env.last_action, np.full(9, 3.))
         self.assertEqual(rewards, [0] * 7 + [1, 1])
         self.assertEqual(info['solved_steps'], 6)
         self.assertFalse(info['solved'])
         env.reset()
         self.assertEqual(env.solved_steps, 0)
         self.assertFalse(env.episode_success)
+
+    def test_absolute_targets_and_invalid_actions(self):
+        env = make_fake_wrapper([False] * 3)
+        target = np.array([2., -1.5, 1.2, -2.5, 0., 1.7, -.3, .02, .03], dtype=np.float32)
+        env.step(target)
+        np.testing.assert_array_equal(env.env.last_action, target.astype(np.float64))
+        self.assertEqual(env.env.last_action.dtype, np.float64)
+        for action in [np.zeros(8), np.full(9, np.nan), np.full(9, np.inf)]:
+            with self.assertRaises(ValueError):
+                env.step(action)
 
     def test_configurable_threshold(self):
         for threshold in (1, 3, 6):
