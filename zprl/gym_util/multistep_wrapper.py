@@ -2,6 +2,7 @@ import gym
 from gym import spaces
 import numpy as np
 from collections import defaultdict, deque
+from copy import deepcopy
 import dill
 
 def stack_repeated(x, n):
@@ -76,7 +77,8 @@ class MultiStepWrapper(gym.Wrapper):
             max_episode_steps=None,
             reward_agg_method='max',
             gamma=0.99,
-            reward_offset=0.0
+            reward_offset=0.0,
+            return_dense=False,
         ):
         super().__init__(env)
         self._action_space = repeated_space(env.action_space, n_action_steps)
@@ -87,6 +89,7 @@ class MultiStepWrapper(gym.Wrapper):
         self.reward_agg_method = reward_agg_method
         self.gamma = gamma
         self.reward_offset = reward_offset
+        self.return_dense = return_dense
         self.n_obs_steps = n_obs_steps
 
         self.obs = deque(maxlen=n_obs_steps+1)
@@ -115,9 +118,16 @@ class MultiStepWrapper(gym.Wrapper):
         chunk_rewards = []
         chunk_dones = []
         truncated = False
+        if self.return_dense:
+            dense_obs = []
+            nominal_actions = np.array(action, copy=True)
         for act in action:
             observation, reward, done, info = super().step(act)
 
+            if self.return_dense:
+                # A simulator can reuse its observation arrays on step or reset.
+                observation = deepcopy(observation)
+                dense_obs.append(observation)
             self.obs.append(observation)
             self.reward.append(reward)
             env_rewards.append(reward)
@@ -146,6 +156,18 @@ class MultiStepWrapper(gym.Wrapper):
         info['raw_reward'] = aggregate(env_rewards, 'sum')
         info['task_reward'] = aggregate(task_rewards, 'max')
         info['executed_action_steps'] = len(chunk_rewards)
+        if self.return_dense:
+            if isinstance(dense_obs[0], dict):
+                next_obs = {key: np.stack([obs[key] for obs in dense_obs])
+                            for key in dense_obs[0]}
+            else:
+                next_obs = np.stack(dense_obs)
+            # The loop stops at the first end flag, so only the last row can end.
+            ends = np.asarray(chunk_dones, dtype=bool)
+            info['dense'] = dict(
+                actions=nominal_actions[:len(ends)], next_obs=next_obs,
+                rewards=np.asarray(task_rewards),
+                terminated=ends & (not truncated), truncated=ends & truncated)
         if truncated:
             info['TimeLimit.truncated'] = True
             info['terminal_observation'] = observation

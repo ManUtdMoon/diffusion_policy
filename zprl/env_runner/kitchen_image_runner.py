@@ -10,7 +10,8 @@ from omegaconf import OmegaConf
 
 from zprl.common.pytorch_util import dict_apply
 from zprl.common.task_language import load_task_language
-from zprl.env.kitchen.kitchen_image_wrapper import KitchenImageWrapper, kitchen_action_space
+from zprl.env.kitchen.kitchen_image_wrapper import (
+    KitchenImageWrapper, kitchen_action_space, select_kitchen_tasks)
 from zprl.env_runner.base_image_runner import BaseImageRunner
 from zprl.gym_util.async_vector_env import AsyncVectorEnv
 from zprl.gym_util.multistep_wrapper import MultiStepWrapper
@@ -63,12 +64,14 @@ class KitchenImageRunner(BaseImageRunner):
             tqdm_interval_sec=5.0,
             record_video=False,
             n_vis=5,
+            task_ids=None,
         ):
         super().__init__(output_dir)
         assert n_test % n_envs == 0
         if OmegaConf.is_config(tasks):
             tasks = OmegaConf.to_container(tasks, resolve=True)
         self.tasks = dict(sorted(tasks.items(), key=lambda item: item[1]['task_id']))
+        self.eval_tasks = select_kitchen_tasks(self.tasks, task_ids)
         if OmegaConf.is_config(shape_meta):
             shape_meta = OmegaConf.to_container(shape_meta, resolve=True)
         shape_meta = copy.deepcopy(shape_meta)
@@ -93,7 +96,7 @@ class KitchenImageRunner(BaseImageRunner):
                           dataset_root=dataset_root, lang_model=lang_model,
                           embedding_dir=embedding_dir, camera=camera,
                           max_steps=max_steps, success_required_steps=success_required_steps,
-                          render_device_id=render_device_id)
+                          render_device_id=render_device_id, task_ids=task_ids)
 
         def env_fn():
             env = KitchenImageWrapper(**env_kwargs)
@@ -124,9 +127,9 @@ class KitchenImageRunner(BaseImageRunner):
         log_data = dict()
         self.last_results = []
         total_successes = 0
-        for task_name, task in self.tasks.items():
+        for task_name, task in self.eval_tasks.items():
             task_successes = 0
-            with tqdm.tqdm(total=self.n_test, desc=f'Eval {task_name}', leave=False,
+            with tqdm.tqdm(total=self.n_test, desc=f'Eval task-{task["task_id"]}', leave=False,
                            mininterval=self.tqdm_interval_sec) as progress:
                 for start in range(0, self.n_test, self.n_envs):
                     seeds = self.test_start_seed + start + np.arange(self.n_envs)
@@ -158,9 +161,9 @@ class KitchenImageRunner(BaseImageRunner):
                     if self.record_video:
                         self.env.call('finish_video')
                     progress.update(self.n_envs)
-            log_data[f'test/{task_name}_sr'] = task_successes / self.n_test
+            log_data[f'test/task-{task["task_id"]}_sr'] = task_successes / self.n_test
             total_successes += task_successes
-        log_data['test/mean_score'] = total_successes / (len(self.tasks) * self.n_test)
+        log_data['test/mean_score'] = total_successes / (len(self.eval_tasks) * self.n_test)
         return log_data
 
     def close(self):

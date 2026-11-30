@@ -4,7 +4,7 @@ camera: left_cap2
 lang_model: clip
 
 language:
-  embedding_dir: ${task.dataset_root}/language_embeddings
+  embedding_dir: ${..dataset_root}/language_embeddings
   presets:
     clip:
       model_id: openai/clip-vit-base-patch32
@@ -60,12 +60,12 @@ action_mse_groups: {}
 
 env_runner:
   _target_: zprl.env_runner.kitchen_image_runner.KitchenImageRunner
-  shape_meta: ${task.shape_meta}
-  tasks: ${task.tasks}
-  dataset_root: ${task.dataset_root}
-  lang_model: ${task.lang_model}
-  embedding_dir: ${task.language.embedding_dir}
-  camera: ${task.camera}
+  shape_meta: ${..shape_meta}
+  tasks: ${..tasks}
+  dataset_root: ${..dataset_root}
+  lang_model: ${..lang_model}
+  embedding_dir: ${..language.embedding_dir}
+  camera: ${..camera}
   n_envs: 25
   n_test: 50
   test_start_seed: 10000

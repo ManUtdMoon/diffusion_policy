@@ -5,6 +5,7 @@ from unittest import mock
 import gym
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 
 from zprl.env_runner.kitchen_image_runner import KitchenImageRunner, _KitchenEvalEnv
 
@@ -114,7 +115,7 @@ class KitchenRunnerTest(unittest.TestCase):
         for task_id in range(5):
             score = np.mean([(task_id + seed) % 3 == 0 for seed in range(
                 runner.test_start_seed, runner.test_start_seed + runner.n_test)])
-            self.assertEqual(result[f'test/task_{task_id}_sr'], score)
+            self.assertEqual(result[f'test/task-{task_id}_sr'], score)
             expected.append(score)
         self.assertAlmostEqual(result['test/mean_score'], np.mean(expected))
         self.assertEqual(len(result), 6)
@@ -144,6 +145,26 @@ class KitchenRunnerTest(unittest.TestCase):
         self.assertEqual(first, runner.run(policy))
         self.assertEqual(policy.reset_count, 20)
         self.assertEqual([episode['seed'] for episode in runner.env.batches[1]], [10, 11, 12])
+
+    def test_active_task_scores_and_episode_ids(self):
+        for task_ids, expected_ids in [(1, [1]), (OmegaConf.create([1, 0]), [0, 1])]:
+            with self.subTest(task_ids=task_ids):
+                runner = self.make_runner(n_envs=2, n_test=2, task_ids=task_ids)
+                result = runner.run(FakePolicy())
+                self.assertEqual(len(runner.tasks), 5)
+                self.assertEqual([e['task_id'] for e in runner.last_results],
+                                 [i for i in expected_ids for _ in range(2)])
+                scores = {}
+                for i in expected_ids:
+                    scores[f'test/task-{i}_sr'] = np.mean([
+                        (i + seed) % 3 == 0 for seed in (10000, 10001)])
+                scores['test/mean_score'] = np.mean(list(scores.values()))
+                self.assertEqual(result, scores)
+
+    def test_invalid_task_selection(self):
+        for task_ids in ([], [1, 1], [5], True, '1'):
+            with self.subTest(task_ids=task_ids), self.assertRaisesRegex(ValueError, 'task'):
+                self.make_runner(task_ids=task_ids)
 
     def test_episode_count_must_be_divisible_by_workers(self):
         for n_envs, n_test in [(3, 5), (25, 2)]:

@@ -1,0 +1,13 @@
+defaults:
+  - /task@_here_: kitchen_image
+  - _self_
+
+dataset: null
+base_ckpt: data/outputs/2026.11.17/17.19.19_train_diffusion_image_accelerate_kitchen_image/checkpoints/epoch_0200.ckpt
+n_envs: 25
+# null uses all five tasks. Use 1 for light or a list for a subset.
+task_ids: 1
+
+env_runner:
+  n_envs: ${..n_envs}
+  task_ids: ${..task_ids}

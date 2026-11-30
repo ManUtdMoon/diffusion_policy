@@ -238,6 +238,20 @@ class KitchenEnvIntegrationTest(unittest.TestCase):
         env.reset(seed=321)
         self.assertEqual(env.task_id, task_id)
 
+    def test_active_task_resets_keep_full_language_cache(self):
+        self.env.close()
+        self.env = KitchenImageWrapper(**kitchen_kwargs(task_ids=[1, 3]))
+        self.assertEqual(len(self.env.language_embeddings), 5)
+        selected = set()
+        for _ in range(12):
+            obs = self.env.reset()
+            selected.add(self.env.task_id)
+            np.testing.assert_array_equal(obs['lang_emb'],
+                                          self.env.language_embeddings[self.env.task_id])
+        self.assertEqual(selected, {1, 3})
+        with self.assertRaisesRegex(ValueError, 'active tasks'):
+            self.env.reset(task_id=0)
+
     def test_reset_sequence_and_global_rng_isolation(self):
         np.random.seed(41)
         expected = np.random.random(10)
@@ -265,7 +279,7 @@ class KitchenEnvIntegrationTest(unittest.TestCase):
         native = self.env.env.unwrapped
         for task_id in range(5):
             env.reset(task_id=task_id, seed=40)
-            for step in range(6):
+            for step in range(1, self.env.success_required_steps + 1):
                 # Exercise the actual native solved predicate, without requiring
                 # a trained policy to discover the goal during this test.
                 native.sim.data.qpos[native.obj['dof_adrs']] = native.goal
@@ -273,8 +287,8 @@ class KitchenEnvIntegrationTest(unittest.TestCase):
                 native.sim.forward()
                 _, reward, done, info = env.step(np.zeros(9))
                 self.assertTrue(info['solved'])
-                self.assertEqual(reward, float(step == 5))
-                self.assertEqual(done, step == 5)
+                self.assertEqual(reward, float(step == self.env.success_required_steps))
+                self.assertEqual(done, step == self.env.success_required_steps)
             self.assertFalse(info['TimeLimit.truncated'])
 
     def test_custom_limit_with_multistep(self):

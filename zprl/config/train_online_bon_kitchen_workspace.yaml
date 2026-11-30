@@ -1,0 +1,51 @@
+defaults:
+  - online_task: kitchen_image
+  - _self_
+
+name: train_online_bon_kitchen_workspace
+_target_: zprl.workspace.train_online_bon_kitchen_workspace.TrainOnlineBoNKitchenWorkspace
+task_name: ${online_task.name}
+exp_name: default
+n_obs_steps: 1
+n_action_steps: 5
+single_gamma: 0.99
+
+policy:
+  num_candidates: 8
+  value_method: mc
+
+critic:
+  _target_: zprl.policy.bon_policy.BoNCritic
+  value_method: ${policy.value_method}
+  num_qs: 2
+  hidden_dim: 512
+
+training:
+  device: cuda:0
+  seed: 0
+  debug: false
+  batch_size: 256
+  q_lr: 1e-4
+  max_grad_norm: 50.0
+  n_envs: ${online_task.n_envs}
+  num_steps: 100000
+  training_freq: 5000
+  utd: 4.0
+  tqdm_interval_sec: 1.0
+
+logging:
+  project: kitchen_online
+  mode: online
+  name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}
+  tags: ["${name}", "${task_name}", "${exp_name}"]
+  id: null
+  group: null
+
+hydra:
+  job:
+    override_dirname: ${name}
+  run:
+    dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+  sweep:
+    dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    subdir: ${hydra.job.num}

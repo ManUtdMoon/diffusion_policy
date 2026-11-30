@@ -14,6 +14,18 @@ from zprl.common.task_language import load_task_language
 ID_MAP = {0: 1, 1: 0, 2: 2, 3: 3}
 
 
+def select_kitchen_tasks(tasks, task_ids=None):
+    """Select scheduled tasks in registry order, keeping the original IDs."""
+    if task_ids is None:
+        return tasks
+    if isinstance(task_ids, int):
+        task_ids = [task_ids]
+
+    selected = {name: task for name, task in tasks.items() if task['task_id'] in task_ids}
+
+    return selected
+
+
 def kitchen_action_space():
     # Franka Kitchen position actuator limits. Checked against the installed
     # model below; also available to the runner without importing MuJoCo/EGL.
@@ -41,13 +53,15 @@ class KitchenImageWrapper(gym.Env):
             max_steps=75,
             success_required_steps=5,
             render_device_id=None,
+            task_ids=None,
         ):
         self.camera_name = None if camera == 'default' else camera
         if OmegaConf.is_config(tasks):
             tasks = OmegaConf.to_container(tasks, resolve=True)
         self.tasks = dict(sorted(copy.deepcopy(tasks).items(), key=lambda item: item[1]['task_id']))
         self.task_names = {task['task_id']: name for name, task in self.tasks.items()}
-        self.task_ids = tuple(self.task_names)
+        active_tasks = select_kitchen_tasks(self.tasks, task_ids)
+        self.task_ids = tuple(task['task_id'] for task in active_tasks.values())
         if embedding_dir is None:
             embedding_dir = Path(dataset_root).expanduser() / 'language_embeddings'
         self.language_embeddings, self.language_manifest = load_task_language(
@@ -73,7 +87,7 @@ class KitchenImageWrapper(gym.Env):
 
         specs = {task_id: copy.deepcopy(gym.spec(name))
                  for task_id, name in self.task_names.items()}
-        spec = copy.deepcopy(specs[self.task_ids[0]])
+        spec = copy.deepcopy(next(iter(specs.values())))
         spec.max_episode_steps = self.max_steps
         self.env = spec.make(act_mode='pos', normalize_act=False)
         native = self.env.unwrapped
@@ -128,6 +142,8 @@ class KitchenImageWrapper(gym.Env):
             self.seed(seed)
         if task_id is None:
             task_id = int(self.np_random.choice(self.task_ids))
+        elif task_id not in self.task_ids:
+            raise ValueError(f'Task {task_id} not active: ({self.task_ids})')
         self.task_id = task_id
         template = self.task_templates[task_id]
         native = self.env.unwrapped
