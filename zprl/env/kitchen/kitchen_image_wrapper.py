@@ -30,8 +30,8 @@ def kitchen_action_space():
     # Franka Kitchen position actuator limits. Checked against the installed
     # model below; also available to the runner without importing MuJoCo/EGL.
     return spaces.Box(
-        np.array([-2.9671, -1.8326, -2.9671, -3.1416, -2.9671, -1.66, -2.9671, 0., 0.]),
-        np.array([2.9671, 1.8326, 2.9671, 0., 2.9671, 2.1817, 2.9671, .04, .04]),
+        np.array([-2.9671, -1.8326, -2.9671, -3.1416, -2.9671, -1.66, -2.9671, 0., 0.], dtype=np.float32),
+        np.array([2.9671, 1.8326, 2.9671, 0., 2.9671, 2.1817, 2.9671, .04, .04], dtype=np.float32),
         dtype=np.float32)
 
 
@@ -54,6 +54,7 @@ class KitchenImageWrapper(gym.Env):
             success_required_steps=5,
             render_device_id=None,
             task_ids=None,
+            track_task_completion=False,
         ):
         self.camera_name = None if camera == 'default' else camera
         if OmegaConf.is_config(tasks):
@@ -62,6 +63,7 @@ class KitchenImageWrapper(gym.Env):
         self.task_names = {task['task_id']: name for name, task in self.tasks.items()}
         active_tasks = select_kitchen_tasks(self.tasks, task_ids)
         self.task_ids = tuple(task['task_id'] for task in active_tasks.values())
+        self.track_task_completion = track_task_completion
         if embedding_dir is None:
             embedding_dir = Path(dataset_root).expanduser() / 'language_embeddings'
         self.language_embeddings, self.language_manifest = load_task_language(
@@ -98,6 +100,10 @@ class KitchenImageWrapper(gym.Env):
         # Preserve XML limit precision before the native position controller.
         native.action_space = spaces.Box(bounds[:, 0], bounds[:, 1], dtype=np.float64)
         self.task_templates = dict()
+        self.task_goal_indices = {
+            task_id: [native.obj[joint]['goal_adr'] for joint in task_spec._kwargs['goal']]
+            for task_id, task_spec in specs.items()
+        }
         for task_id, task_spec in specs.items():
             kwargs = task_spec._kwargs
             # Native set_goal(dict) runs before the first simulation step.
@@ -154,6 +160,8 @@ class KitchenImageWrapper(gym.Env):
         self.elapsed_steps = 0
         self.solved_steps = 0
         self.episode_success = False
+        if self.track_task_completion:
+            self.task_solved_steps = np.zeros(len(self.task_names), dtype=np.int64)
         return self.get_observation(self.env.reset())
 
     def get_observation(self, raw_obs):
@@ -181,6 +189,16 @@ class KitchenImageWrapper(gym.Env):
         info = dict(
             task_id=self.task_id, solved=solved, solved_steps=self.solved_steps,
             episode_success=self.episode_success, task_reward=reward)
+        if self.track_task_completion:
+            native = self.env.unwrapped
+            positions = native.sim.data.qpos[native.obj['dof_adrs']]
+            for index, task_id in enumerate(self.task_names):
+                indices = self.task_goal_indices[task_id]
+                goal = self.task_templates[task_id]['goal'][indices]
+                solved = np.all(np.abs(positions[indices] - goal) <
+                                0.15 * native.obj['dof_ranges'][indices])
+                self.task_solved_steps[index] += int(solved)
+            info['task_solved_steps'] = self.task_solved_steps.copy()
         if 'TimeLimit.truncated' in raw_info:
             info['TimeLimit.truncated'] = bool(raw_info['TimeLimit.truncated'])
         return obs, reward, done, info

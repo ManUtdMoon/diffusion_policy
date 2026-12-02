@@ -39,6 +39,7 @@ def make_fake_wrapper(solved, threshold=6, max_steps=75):
     env = KitchenImageWrapper.__new__(KitchenImageWrapper)
     env.env = FakeKitchen(solved, max_steps)
     env.success_required_steps = threshold
+    env.track_task_completion = False
     env.action_space = kitchen_action_space()
     env.observation_space = gym.spaces.Box(-np.inf, np.inf, shape=(9,), dtype=np.float32)
     env.get_observation = lambda obs: obs
@@ -186,6 +187,28 @@ class KitchenEnvIntegrationTest(unittest.TestCase):
     def tearDown(self):
         self.env.close()
         self.env.close()
+
+    def test_independent_task_completion_and_reset(self):
+        env = self.env
+        env.track_task_completion = True
+        env.reset(task_id=0, seed=40)
+        native = env.env.unwrapped
+        for _ in range(env.success_required_steps):
+            for task_id in (1, 2):
+                indices = env.task_goal_indices[task_id]
+                native.sim.data.qpos[native.obj['dof_adrs'][indices]] = (
+                    env.task_templates[task_id]['goal'][indices])
+            native.sim.data.qvel[:] = 0
+            native.sim.forward()
+            _, _, _, info = env.step(np.zeros(9))
+        np.testing.assert_array_equal(
+            info['task_solved_steps'] >= env.success_required_steps,
+            [False, True, True, False, False])
+        self.assertFalse(info['episode_success'])
+        saved = info['task_solved_steps'].copy()
+        env.reset(task_id=1, seed=40)
+        np.testing.assert_array_equal(env.task_solved_steps, np.zeros(5))
+        np.testing.assert_array_equal(info['task_solved_steps'], saved)
 
     def test_native_task_templates_and_five_task_timeout(self):
         env = self.env

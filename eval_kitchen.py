@@ -7,13 +7,40 @@ import random
 import click
 
 
+def summarize_task_completion(episodes, tasks):
+    """Rows are instructed tasks; columns are independently completed tasks."""
+    task_ids = sorted(task['task_id'] for task in tasks.values())
+    instruction_task_ids = sorted({episode['task_id'] for episode in episodes})
+    rates = []
+    off_instruction_rates = []
+    wrong_only_rates = []
+    for task_id in instruction_task_ids:
+        selected = [episode for episode in episodes if episode['task_id'] == task_id]
+        completed = [set(episode['completed_task_ids']) for episode in selected]
+        rates.append([sum(other in ids for ids in completed) / len(selected)
+                      for other in task_ids])
+        off_instruction_rates.append(
+            sum(bool(ids - {task_id}) for ids in completed) / len(selected))
+        wrong_only_rates.append(
+            sum(bool(ids) and task_id not in ids for ids in completed) / len(selected))
+    return dict(
+        task_ids=task_ids,
+        instruction_task_ids=instruction_task_ids,
+        completion_rates=rates,
+        off_instruction_rates=off_instruction_rates,
+        wrong_only_rates=wrong_only_rates,
+        criterion='Each task uses only its goal joints, with error < 15% of joint range '
+                  'for at least success_required_steps cumulative control steps.')
+
+
 @click.command()
 @click.option('-c', '--checkpoint', type=click.Path(exists=True, dir_okay=False), required=True)
 @click.option('-o', '--output-dir', type=click.Path(file_okay=False), required=True)
 @click.option('-d', '--device', default='cuda:0', show_default=True)
 @click.option('--n-rollouts', default=None, type=click.IntRange(min=1),
     help='Episodes per task; defaults to checkpoint runner.n_test.')
-@click.option('--n-envs', default=None, type=click.IntRange(min=1))
+@click.option('--n-envs', default=None, type=click.IntRange(min=1),
+    help='Parallel environments; defaults to checkpoint runner.n_envs.')
 @click.option('--max-steps', default=None, type=click.IntRange(min=1))
 @click.option('--success-required-steps', default=None, type=click.IntRange(min=1))
 @click.option('-t', '--n-action-steps', default=None, type=click.IntRange(min=1))
@@ -88,11 +115,14 @@ def main(checkpoint, output_dir, device, n_rollouts, n_envs, max_steps,
     torch.backends.cudnn.benchmark = False
     output = pathlib.Path(output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
+    runner_cfg.track_task_completion = True
     runner = hydra.utils.instantiate(runner_cfg, output_dir=str(output),
                                     record_video=record_video, n_vis=n_vis)
     try:
         metrics = runner.run(policy)
+        task_completion = summarize_task_completion(runner.last_results, runner.tasks)
         result = dict(metrics=metrics, episodes=runner.last_results,
+            task_completion=task_completion,
             checkpoint=str(pathlib.Path(checkpoint).resolve()), checkpoint_epoch=checkpoint_epoch,
             state_key=state_key, device=str(device), policy_seed=policy_seed,
             n_action_steps=n_action_steps, num_inference_steps=policy.num_inference_steps,
@@ -101,6 +131,8 @@ def main(checkpoint, output_dir, device, n_rollouts, n_envs, max_steps,
         with (output / 'eval_log.json').open('w') as file:
             json.dump(result, file, indent=2, allow_nan=False)
         click.echo(json.dumps(metrics, indent=2, allow_nan=False))
+        click.echo('Task completion rates (rows = instruction, columns = completed task)')
+        click.echo(json.dumps(task_completion, indent=2, allow_nan=False))
     finally:
         runner.close()
 

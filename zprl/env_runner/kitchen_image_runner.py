@@ -65,6 +65,7 @@ class KitchenImageRunner(BaseImageRunner):
             record_video=False,
             n_vis=5,
             task_ids=None,
+            track_task_completion=False,
         ):
         super().__init__(output_dir)
         assert n_test % n_envs == 0
@@ -89,6 +90,8 @@ class KitchenImageRunner(BaseImageRunner):
         self.record_video = record_video
         self.n_vis = n_vis
         self.last_results = []
+        self.track_task_completion = track_task_completion
+        self.success_required_steps = success_required_steps
         self.video_dir = Path(output_dir).resolve() / 'media'
         if record_video:
             self.video_dir.mkdir(parents=True, exist_ok=True)
@@ -96,7 +99,8 @@ class KitchenImageRunner(BaseImageRunner):
                           dataset_root=dataset_root, lang_model=lang_model,
                           embedding_dir=embedding_dir, camera=camera,
                           max_steps=max_steps, success_required_steps=success_required_steps,
-                          render_device_id=render_device_id, task_ids=task_ids)
+                          render_device_id=render_device_id, task_ids=task_ids,
+                          track_task_completion=track_task_completion)
 
         def env_fn():
             env = KitchenImageWrapper(**env_kwargs)
@@ -157,6 +161,14 @@ class KitchenImageRunner(BaseImageRunner):
                                       success=bool(info['episode_success'][-1]))
                         if 'solved_steps' in info:
                             result['solved_steps'] = int(info['solved_steps'][-1])
+                        if self.track_task_completion:
+                            counts = info['task_solved_steps'][-1]
+                            result['task_solved_steps'] = {
+                                str(spec['task_id']): int(count)
+                                for spec, count in zip(self.tasks.values(), counts)}
+                            result['completed_task_ids'] = [
+                                spec['task_id'] for spec, count in zip(self.tasks.values(), counts)
+                                if count >= self.success_required_steps]
                         self.last_results.append(result)
                     if self.record_video:
                         self.env.call('finish_video')
