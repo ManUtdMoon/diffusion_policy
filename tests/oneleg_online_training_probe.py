@@ -37,7 +37,7 @@ def main():
     import numpy as np
     import torch
     from zprl.common.oneleg_online import load_oneleg_base
-    from zprl.common.oneleg_episode_replay_buffer import OneLegEpisodeReplayBuffer, OneLegEpisodeCollector
+    from zprl.buffer.oneleg_episode_replay_buffer import OneLegEpisodeReplayBuffer, OneLegEpisodeCollector
     from zprl.env.furniturebench.oneleg_env import OneLegEnv
     from zprl.env.furniturebench.oneleg_online_env import OneLegOnlineEnv
     from zprl.policy.oneleg_history_policy import OneLegHistorySumPolicy, OneLegHistoryNoiseSumPolicy

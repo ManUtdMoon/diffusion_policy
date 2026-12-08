@@ -13,7 +13,7 @@ from omegaconf import OmegaConf
 
 from tests.test_oneleg_online_history import FakeBase
 from tests.test_oneleg_online_wrapper import ScriptedOneLegEnv
-from zprl.common.oneleg_episode_replay_buffer import OneLegEpisodeCollector
+from zprl.buffer.oneleg_episode_replay_buffer import OneLegEpisodeCollector
 from zprl.env.furniturebench.oneleg_online_env import OneLegOnlineEnv
 from zprl.workspace.train_online_reactive_history_oneleg_workspace import TrainOnlineReactiveHistoryOneLegWorkspace
 from zprl.workspace.train_online_reactive_history_noise_oneleg_workspace import TrainOnlineReactiveHistoryNoiseOneLegWorkspace

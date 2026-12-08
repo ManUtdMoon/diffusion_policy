@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from zprl.common.reactive_history import HistoryWindow, NoiseHistoryReplayBufferSamples
-from zprl.common.reactive_history_noise_replay_buffer import ReactiveHistoryNoiseReplayBuffer
+from zprl.buffer.reactive_history_noise_replay_buffer import ReactiveHistoryNoiseReplayBuffer
 from tests.test_reactive_history_noise_policy import make_sum, make_obs
 
 
@@ -123,7 +123,7 @@ class NoiseHistoryReplayTest(unittest.TestCase):
                                 np.testing.assert_array_equal(getattr(buffer, key), value)
 
     def test_history_reconstruction_matches_existing_buffer(self):
-        from zprl.common.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
+        from zprl.buffer.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
         noise = make_buffer(n_steps=2, history_length=4, n_envs=2, capacity=8)
         old = ReactiveHistoryReplayBuffer(
             16, noise.observation_space, noise.action_space, device='cpu', n_envs=2,

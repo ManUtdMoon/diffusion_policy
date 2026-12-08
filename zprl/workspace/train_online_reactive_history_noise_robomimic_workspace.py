@@ -27,7 +27,7 @@ from zprl.policy.reactive_history_noise_policy import HistoryNoisePolicy as Nois
 from zprl.env_runner.base_image_runner import BaseImageRunner
 from zprl.common.json_logger import JsonLogger
 from zprl.common.pytorch_util import dict_apply
-from zprl.common.reactive_history_noise_replay_buffer import ReactiveHistoryNoiseReplayBuffer
+from zprl.buffer.reactive_history_noise_replay_buffer import ReactiveHistoryNoiseReplayBuffer
 from zprl.model.common.rotation_transformer import RotationTransformer
 from zprl.model.vision.crop_randomizer import CROP_RANDOMIZER_TYPES
 from zprl.env_runner.robomimic_image_runner import create_env

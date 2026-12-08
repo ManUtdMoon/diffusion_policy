@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
-from zprl.common.reactive_replay_buffer import ReactiveNStepReplayBuffer
+from zprl.buffer.reactive_replay_buffer import ReactiveNStepReplayBuffer
 
 from zprl.policy.reactive_policy import ResiduePolicy, SumPolicy
 from zprl.policy.residue_policy import SumPolicy as ActionSumPolicy

@@ -16,7 +16,7 @@ from zprl.workspace.train_online_bon_kitchen_workspace import PendingEpisode, pr
 
 class ReplayProbe:
     """Exercise the MC consumer with a fixed real window from the last submission."""
-    def __init__(self, n_obs_steps, n_action_steps, gamma, device):
+    def __init__(self, n_obs_steps, n_action_steps, gamma, device, buffer_size):
         self.horizon = n_action_steps
         self.device = device
 
@@ -24,10 +24,10 @@ class ReplayProbe:
         steps = episode['steps']
         assert episode['task_id'] == 1 and not episode['episode_success']
         assert len(steps['actions']) == 6 and steps['truncated'].sum() == 1
+        assert len(steps['obs_emb']) == 7 and 'next_obs_emb' not in steps
         assert steps['truncated'][-1] and not steps['terminated'].any()
-        np.testing.assert_array_equal(steps['obs_emb'][1:], steps['next_obs_emb'][:-1])
         end = self.horizon - 1
-        self.window = dict(obs_emb=steps['obs_emb'][0], next_obs_emb=steps['next_obs_emb'][end],
+        self.window = dict(obs_emb=steps['obs_emb'][0], next_obs_emb=steps['obs_emb'][end + 1],
                            actions=steps['actions'][:self.horizon], valid_steps=np.int64(self.horizon),
                            rewards=np.float32(0), terminated=steps['terminated'][end],
                            truncated=steps['truncated'][end], rtg=steps['rtg'][0])
@@ -64,8 +64,8 @@ class KitchenWorkspaceTest(unittest.TestCase):
         episode = prepare_episode(pending, base, 3, 0.5, task_id=1, episode_success=True)
         self.assertEqual(base.batch_lengths, [3, 1])
         steps = episode['steps']
-        np.testing.assert_array_equal(steps['obs_emb'][:, 0], [0, 2, 4])
-        np.testing.assert_array_equal(steps['next_obs_emb'][:, 0], [2, 4, 6])
+        self.assertNotIn('next_obs_emb', steps)
+        np.testing.assert_array_equal(steps['obs_emb'][:, 0], [0, 2, 4, 6])
         np.testing.assert_array_equal(steps['actions'][:, 0], [1, 2, 3])
         np.testing.assert_array_equal(steps['rtg'], [.25, .5, 1])
 

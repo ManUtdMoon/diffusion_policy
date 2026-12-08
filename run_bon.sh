@@ -36,7 +36,7 @@ run_worker() {
 
             local task_tag="task_${task_ids}"
             [[ "${task_ids}" == "null" ]] && task_tag="task_all"
-            local exp_name="bon-e900-mc-${task_tag}"
+            local exp_name="bon-e200-mc-${task_tag}"
             local job_dir="${run_root}/${task_tag}/seed_${seed}"
             mkdir -p "${job_dir}"
             printf '%s\tSTART\tgpu=%s\ttask_ids=%s\tseed=%s\n' \
@@ -84,7 +84,7 @@ if tmux has-session -t "${SESSION}" 2>/dev/null; then
     exit 1
 fi
 
-RUN_ROOT="${RUN_ROOT:-${ROOT_DIR}/data/outputs/bon_kitchen_$(date +%Y%m%d_%H%M%S)}"
+RUN_ROOT="${RUN_ROOT:-${ROOT_DIR}/data/outputs_remote/bon_kitchen_$(date +%Y%m%d_%H%M%S)}"
 mkdir -p "${RUN_ROOT}"
 
 for worker_id in "${!GPUS[@]}"; do

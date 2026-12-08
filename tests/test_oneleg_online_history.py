@@ -5,7 +5,7 @@ import gymnasium
 import numpy as np
 import torch
 
-from zprl.common.oneleg_episode_replay_buffer import OneLegEpisodeReplayBuffer, OneLegEpisodeCollector
+from zprl.buffer.oneleg_episode_replay_buffer import OneLegEpisodeReplayBuffer, OneLegEpisodeCollector
 from zprl.env.furniturebench.oneleg_online_env import OneLegOnlineEnv
 from zprl.policy.oneleg_history_policy import OneLegHistorySumPolicy, OneLegHistoryNoiseSumPolicy
 from zprl.policy.reactive_history_policy import HistoryResiduePolicy

@@ -17,7 +17,7 @@ from omegaconf import OmegaConf
 
 from tests import test_reactive_history_policy as policy_tests
 from tests.test_reactive_policy import DummyBasePolicy as BasePolicy, FakeVectorEnv
-from zprl.common.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
+from zprl.buffer.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
 from zprl.model.rl_history import HistoryActor, HistoryQEnsemble
 from zprl.model.gru_history_encoder import GRUHistoryEncoder
 from zprl.policy.reactive_history_policy import HistoryResiduePolicy, HistorySumPolicy

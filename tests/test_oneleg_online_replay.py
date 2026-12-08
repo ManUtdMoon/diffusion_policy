@@ -7,8 +7,8 @@ from unittest.mock import patch
 import gymnasium
 import numpy as np
 
-from zprl.common.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
-from zprl.common.reactive_history_noise_replay_buffer import ReactiveHistoryNoiseReplayBuffer
+from zprl.buffer.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
+from zprl.buffer.reactive_history_noise_replay_buffer import ReactiveHistoryNoiseReplayBuffer
 
 
 def scalar_sample(buffer, start, env_index):

@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from stable_baselines3.common.type_aliases import ReplayBufferSamples
 
-from zprl.common.reactive_replay_buffer import ReactiveNStepReplayBuffer
+from zprl.buffer.reactive_replay_buffer import ReactiveNStepReplayBuffer
 from zprl.policy.residue_policy import ResiduePolicy
 
 

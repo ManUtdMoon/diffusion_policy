@@ -17,7 +17,7 @@ from omegaconf import OmegaConf
 from tests.test_reactive_history_noise_policy import FakeNoiseBase, make_obs
 from tests.test_reactive_history_noise_replay import sample_at
 from tests.test_robomimic_image_runner_subtask import DummyProgress
-from zprl.common.reactive_history_noise_replay_buffer import ReactiveHistoryNoiseReplayBuffer
+from zprl.buffer.reactive_history_noise_replay_buffer import ReactiveHistoryNoiseReplayBuffer
 from zprl.env_runner.robomimic_image_runner import RobomimicImageRunner
 from zprl.model.gru_history_encoder import GRUHistoryEncoder
 from zprl.policy.reactive_history_noise_policy import HistoryNoisePolicy, HistoryNoiseSumPolicy

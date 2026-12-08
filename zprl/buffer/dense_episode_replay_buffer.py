@@ -1,0 +1,169 @@
+"""Bounded dense replay with whole-episode FIFO eviction."""
+
+from collections import deque
+from typing import NamedTuple, TypedDict
+
+import numpy as np
+import torch
+
+
+class EpisodeSteps(TypedDict):
+    obs_emb: np.ndarray     # [L+1, E], frozen BC encodings including the frame before autoreset
+    actions: np.ndarray     # [L, A], normalized nominal actions
+    rewards: np.ndarray     # [L], one task reward per real control step
+    terminated: np.ndarray  # [L], bool
+    truncated: np.ndarray   # [L], bool
+    rtg: np.ndarray         # [L], discounted to episode end
+
+
+class DenseEpisode(TypedDict):
+    task_id: int
+    episode_success: bool
+    steps: EpisodeSteps
+
+
+class DenseBatch(TypedDict):
+    obs_emb: torch.Tensor       # [B, To*E], left-pad history with the first frame
+    next_obs_emb: torch.Tensor  # [B, To*E], at the end of the real window
+    actions: torch.Tensor       # [B, H, A], right-pad with the final real action
+    valid_steps: torch.Tensor   # [B], real length of each window
+    rewards: torch.Tensor       # [B], discounted sum over valid steps
+    terminated: torch.Tensor    # [B], bool at window end
+    truncated: torch.Tensor     # [B], bool at window end
+    rtg: torch.Tensor           # [B], return from window start
+
+
+class EpisodeIndex(NamedTuple):
+    """Metadata shared by the global FIFO and per-task queues; start is absolute."""
+    task_id: int
+    start: int
+    length: int
+
+
+class DenseEpisodeReplayBuffer:
+    def __init__(self, n_obs_steps: int, n_action_steps: int, gamma: float,
+                 device: torch.device, buffer_size: int = 500_000):
+        """Keep at most buffer_size slots (L+1 per episode) resident on the training device."""
+        if buffer_size < 2:
+            raise ValueError('buffer_size must be at least 2')
+        self.n_obs_steps = n_obs_steps
+        self.n_action_steps = n_action_steps
+        self.gamma = gamma
+        self.device = torch.device(device)
+        self.buffer_size = buffer_size
+        self.episodes = deque()
+        self.task_episodes = {}
+        self.task_num_steps = {}
+        self.num_steps = 0
+        self.num_slots = 0
+        self.pos = 0
+        self.step_pos = 0
+        self.step_slots = torch.empty(self.buffer_size, dtype=torch.int64, device=self.device)
+        self.data = None
+
+    def size(self):
+        return self.num_steps
+
+    @property
+    def episode_lengths(self):
+        return tuple(episode.length for episode in self.episodes)
+
+    def add_episode(self, episode: DenseEpisode) -> None:
+        """Copy a complete episode, evicting oldest whole episodes to make room."""
+        length = len(episode['steps']['rewards'])
+        span = length + 1
+        if not (0 < length and span <= self.buffer_size):
+            raise ValueError('Episode length must be at least 1 and length + 1 <= buffer_size')
+        entry = EpisodeIndex(task_id=int(episode['task_id']), start=self.pos, length=length)
+        steps = {}
+        for key in EpisodeSteps.__annotations__:
+            value = np.asarray(episode['steps'][key])
+            expected_len = span if key == 'obs_emb' else length
+            if len(value) != expected_len:
+                raise ValueError(f'Unaligned episode field: {key}')
+            if self.data is not None and value.shape[1:] != self.data[key].shape[1:]:
+                raise ValueError(f'Episode field shape changed: {key}')
+            value = torch.from_numpy(value)
+            steps[key] = (value.float() if value.is_floating_point() else value).to(self.device)
+        if self.data is None:
+            self.data = {key: torch.empty((self.buffer_size,) + value.shape[1:],
+                                          dtype=value.dtype, device=self.device)
+                         for key, value in steps.items()}
+            self.data['start'] = torch.empty(self.buffer_size, dtype=torch.int64, device=self.device)
+            self.data['end'] = torch.empty(self.buffer_size, dtype=torch.int64, device=self.device)
+        while self.num_slots + span > self.buffer_size:
+            oldest = self.episodes.popleft()
+            self.num_steps -= oldest.length
+            self.num_slots -= oldest.length + 1
+            self.task_episodes[oldest.task_id].popleft()
+            self.task_num_steps[oldest.task_id] -= oldest.length
+            if not self.task_episodes[oldest.task_id]:
+                del self.task_episodes[oldest.task_id]
+                del self.task_num_steps[oldest.task_id]
+        slot_indices = torch.arange(self.pos, self.pos + span, device=self.device) % self.buffer_size
+        real_slots, term_slot = slot_indices[:-1], slot_indices[-1]
+        self.data['obs_emb'][slot_indices] = steps['obs_emb']
+        for key, value in steps.items():
+            if key == 'obs_emb':
+                continue
+            self.data[key][real_slots] = value
+            self.data[key][term_slot] = (
+                float('nan') if value.is_floating_point() else (False if value.dtype == torch.bool else -1))
+        # Absolute indices keep histories and windows valid across ring wraparound.
+        self.data['start'][real_slots] = self.pos
+        self.data['end'][real_slots] = self.pos + length
+        self.data['start'][term_slot] = -1
+        self.data['end'][term_slot] = -1
+        step_indices = torch.arange(self.step_pos, self.step_pos + length, device=self.device) % self.buffer_size
+        self.step_slots[step_indices] = torch.arange(self.pos, self.pos + length, device=self.device)
+        self.pos += span
+        self.num_slots += span
+        self.step_pos += length
+        self.num_steps += length
+        self.episodes.append(entry)
+        self.task_episodes.setdefault(entry.task_id, deque()).append(entry)
+        self.task_num_steps[entry.task_id] = self.task_num_steps.get(entry.task_id, 0) + length
+
+    def sample(self, batch_size: int) -> DenseBatch:
+        """Sample real control-step starts uniformly with replacement, within episode boundaries."""
+        return self._get_samples(self._sample_indices(batch_size))
+
+    def _sample_indices(self, batch_size: int) -> torch.Tensor:
+        """Override for task-weighted sampling; return absolute int64 starts on self.device.
+
+        Live episodes are indexed by task_episodes, with counts in task_num_steps.
+        Every returned start must belong to [episode.start, episode.start + episode.length).
+        """
+        u = torch.randint(self.num_steps, (batch_size,), device=self.device) + self.step_pos - self.num_steps
+        return self.step_slots[u % self.buffer_size]
+
+    def _get_samples(self, t: torch.Tensor) -> DenseBatch:
+        """Build windows from absolute starts; override for other return horizons.
+
+        data['start'] and data['end'] delimit the containing episode's real steps
+        in absolute slots, while slot `end` holds its terminal observation.
+        """
+        d = self.data
+        slots = t % self.buffer_size
+        start, end = d['start'][slots, None], d['end'][slots, None]
+
+        # Real window [t, t+valid); indices past the episode repeat its final step.
+        offsets = torch.arange(self.n_action_steps, device=self.device)
+        idx = torch.maximum(t[:, None], torch.minimum(t[:, None] + offsets, end - 1))
+        last = idx[:, -1]
+        valid = last - t + 1
+        discount = self.gamma ** offsets * (offsets < valid[:, None])
+        rewards = (d['rewards'][idx % self.buffer_size] * discount).sum(1)
+
+        # Frame histories, left-padded with the episode's first frame; slot `end` holds e_L.
+        lags = torch.arange(self.n_obs_steps - 1, -1, -1, device=self.device)
+        obs_idx = torch.maximum(t[:, None] - lags, start) % self.buffer_size
+        next_obs_idx = torch.maximum(last[:, None] + 1 - lags, start) % self.buffer_size
+        last_slots = last % self.buffer_size
+
+        return dict(
+            obs_emb=d['obs_emb'][obs_idx].flatten(1),
+            next_obs_emb=d['obs_emb'][next_obs_idx].flatten(1),
+            actions=d['actions'][idx % self.buffer_size], valid_steps=valid, rewards=rewards,
+            terminated=d['terminated'][last_slots], truncated=d['truncated'][last_slots],
+            rtg=d['rtg'][slots])

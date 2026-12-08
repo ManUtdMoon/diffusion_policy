@@ -24,7 +24,7 @@ def main():
     import isaacgym
     import numpy as np
     import torch
-    from zprl.common.oneleg_episode_replay_buffer import OneLegEpisodeCollector
+    from zprl.buffer.oneleg_episode_replay_buffer import OneLegEpisodeCollector
 
     if args.method == 'resrl':
         import zprl.workspace.train_online_reactive_history_oneleg_workspace as module

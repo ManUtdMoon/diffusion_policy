@@ -3,7 +3,7 @@ from typing import Optional
 import numpy as np
 from stable_baselines3.common.vec_env import VecNormalize
 
-from zprl.common.history_replay_buffer import HistoryReplayBufferBase
+from zprl.buffer.history_replay_buffer import HistoryReplayBufferBase
 from zprl.common.reactive_history import NoiseHistoryReplayBufferSamples
 
 

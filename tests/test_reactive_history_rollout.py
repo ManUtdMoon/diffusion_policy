@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from zprl.common.reactive_history import HistoryWindow
-from zprl.common.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
+from zprl.buffer.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
 from zprl.gym_util.multistep_wrapper import MultiStepWrapper
 from zprl.policy.reactive_history_policy import HistoryResiduePolicy, HistorySumPolicy
 

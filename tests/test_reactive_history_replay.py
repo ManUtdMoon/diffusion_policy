@@ -6,8 +6,8 @@ import numpy as np
 import torch
 
 from zprl.common.reactive_history import HistoryReplayBufferSamples
-from zprl.common.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
-from zprl.common.reactive_replay_buffer import ReactiveNStepReplayBuffer
+from zprl.buffer.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
+from zprl.buffer.reactive_replay_buffer import ReactiveNStepReplayBuffer
 
 
 def make_buffer(n_steps=2, history_length=4, n_envs=1, buffer_size=16,

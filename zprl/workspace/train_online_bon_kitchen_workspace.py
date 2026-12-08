@@ -16,7 +16,7 @@ import torch
 import tqdm
 import wandb
 
-from zprl.common.dense_episode_replay_buffer import DenseEpisode, DenseEpisodeReplayBuffer
+from zprl.buffer.dense_episode_replay_buffer import DenseEpisode, DenseEpisodeReplayBuffer
 from zprl.common.json_logger import JsonLogger
 from zprl.common.task_language import load_task_language, resolve_task_language_shape
 from zprl.env.kitchen.kitchen_image_wrapper import (
@@ -60,7 +60,7 @@ def prepare_episode(pending, base_policy, encode_batch_size, gamma, task_id, epi
     for t in reversed(range(len(actions))):
         value = steps['rewards'][t] + gamma * value
         rtg[t] = value
-    steps.update(obs_emb=emb[:-1], next_obs_emb=emb[1:], rtg=rtg)
+    steps.update(obs_emb=emb, rtg=rtg)
     return dict(steps=steps, task_id=task_id, episode_success=episode_success)
 
 
@@ -157,7 +157,7 @@ class TrainOnlineBoNKitchenWorkspace(BaseWorkspace):
             self.q_optimizer = self.critic.get_optimizer(train.q_lr)['q_optimizer']
             replay = DenseEpisodeReplayBuffer(
                 n_obs_steps, n_action_steps, cfg.single_gamma,
-                device=self.policy.device
+                device=self.policy.device, buffer_size=train.buffer_size
             )
             progress = stack.enter_context(
                 tqdm.tqdm(

@@ -14,7 +14,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from stable_baselines3.common.type_aliases import ReplayBufferSamples
 
-from zprl.common.reactive_replay_buffer import ReactiveNStepReplayBuffer
+from zprl.buffer.reactive_replay_buffer import ReactiveNStepReplayBuffer
 from zprl.model.common.normalizer import SingleFieldLinearNormalizer
 from zprl.policy.flow_match_unet_image_policy import FlowMatchUnetImagePolicy
 from zprl.policy.residue_policy import ResiduePolicy, SumPolicy

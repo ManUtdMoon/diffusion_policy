@@ -25,6 +25,7 @@ training:
   seed: 0
   debug: false
   batch_size: 256
+  buffer_size: 500000  # Dense control-step transitions, evicted by whole episode.
   q_lr: 1e-4
   max_grad_norm: 50.0
   n_envs: ${online_task.n_envs}
@@ -45,7 +46,7 @@ hydra:
   job:
     override_dirname: ${name}
   run:
-    dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    dir: data/outputs_remote/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
   sweep:
-    dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    dir: data/outputs_remote/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
     subdir: ${hydra.job.num}

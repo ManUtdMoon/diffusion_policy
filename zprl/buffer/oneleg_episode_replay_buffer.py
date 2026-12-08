@@ -3,8 +3,8 @@
 import numpy as np
 import torch
 
-from zprl.common.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
-from zprl.common.reactive_history_noise_replay_buffer import ReactiveHistoryNoiseReplayBuffer
+from zprl.buffer.reactive_history_replay_buffer import ReactiveHistoryReplayBuffer
+from zprl.buffer.reactive_history_noise_replay_buffer import ReactiveHistoryNoiseReplayBuffer
 
 
 class OneLegEpisodeReplayBuffer:

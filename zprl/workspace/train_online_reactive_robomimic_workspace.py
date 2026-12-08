@@ -30,7 +30,7 @@ from zprl.env_runner.base_image_runner import BaseImageRunner
 from zprl.common.checkpoint_util import TopKCheckpointManager
 from zprl.common.json_logger import JsonLogger
 from zprl.common.pytorch_util import dict_apply, optimizer_to
-from zprl.common.reactive_replay_buffer import ReactiveNStepReplayBuffer
+from zprl.buffer.reactive_replay_buffer import ReactiveNStepReplayBuffer
 from zprl.model.common.rotation_transformer import RotationTransformer
 from zprl.model.vision.crop_randomizer import CROP_RANDOMIZER_TYPES
 from zprl.model.common.shape_util import assert_shape

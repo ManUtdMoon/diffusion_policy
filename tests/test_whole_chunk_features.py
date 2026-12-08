@@ -13,7 +13,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from stable_baselines3.common.type_aliases import ReplayBufferSamples
 
-from zprl.common.reactive_replay_buffer import ReactiveNStepReplayBuffer
+from zprl.buffer.reactive_replay_buffer import ReactiveNStepReplayBuffer
 from zprl.policy.residue_policy import ResiduePolicy
 from zprl.workspace import train_online_robomimic_workspace as workspace_module
 from tests.test_reactive_n_step_replay import ConstantQ, sample_at
