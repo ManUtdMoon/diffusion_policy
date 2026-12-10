@@ -4,11 +4,18 @@ set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_PATH="${ROOT_DIR}/run_bon.sh"
-SESSION="${SESSION:-bon-kitchen}"
+# Usage: ./run_bon.sh [iql|mc]
+VALUE_METHOD="${1:-iql}"
+case "${VALUE_METHOD}" in
+    iql|mc) ;;
+    *) echo "Usage: $0 [iql|mc]" >&2; exit 2 ;;
+esac
+SESSION="${SESSION:-bon-kitchen-${VALUE_METHOD}}"
 GPUS=(0 1 2 3)
 SEEDS=(40 50 60)
-# 0 knob1, 2 sdoor, 3 ldoor, 4 micro; null runs all five tasks. light (1) is done.
-TASK_IDS=(0 1 2 3 4 null)
+# 0 knob1, 1 light, 2 sdoor, 3 ldoor, 4 micro. Use TASK_IDS=null for a joint run.
+TASK_IDS="${TASK_IDS:-0 1 2 3 4}"
+read -r -a tasks <<< "${TASK_IDS}"
 
 run_worker() {
     source "$HOME/mihomo/proxy.sh"
@@ -27,7 +34,7 @@ run_worker() {
     set -u
     export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:/usr/lib/x86_64-linux-gnu:$HOME/.mujoco/mujoco210/bin"
 
-    for task_ids in "${TASK_IDS[@]}"; do
+    for task_ids in "${tasks[@]}"; do
         for seed in "${SEEDS[@]}"; do
             if (( job_idx % ${#GPUS[@]} != worker_id )); then
                 ((job_idx += 1))
@@ -35,8 +42,8 @@ run_worker() {
             fi
 
             local task_tag="task_${task_ids}"
-            [[ "${task_ids}" == "null" ]] && task_tag="task_all"
-            local exp_name="bon-e200-mc-${task_tag}"
+            [[ "${task_ids}" == "null" ]] && task_tag=task_all
+            local exp_name="bon-e200-${VALUE_METHOD}-${task_tag}"
             local job_dir="${run_root}/${task_tag}/seed_${seed}"
             mkdir -p "${job_dir}"
             printf '%s\tSTART\tgpu=%s\ttask_ids=%s\tseed=%s\n' \
@@ -45,6 +52,7 @@ run_worker() {
             MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID="${gpu}" \
                 python train.py \
                 --config-name=train_online_bon_kitchen_workspace \
+                "policy.value_method=${VALUE_METHOD}" \
                 "online_task.task_ids=${task_ids}" \
                 "training.device=cuda:${gpu}" \
                 "training.seed=${seed}" \
@@ -70,8 +78,8 @@ run_worker() {
     return "${failures}"
 }
 
-if [[ "${1:-}" == "--worker" ]]; then
-    run_worker "$2" "$3" "$4"
+if [[ "${2:-}" == "--worker" ]]; then
+    run_worker "$3" "$4" "$5"
     exit $?
 fi
 
@@ -84,13 +92,14 @@ if tmux has-session -t "${SESSION}" 2>/dev/null; then
     exit 1
 fi
 
-RUN_ROOT="${RUN_ROOT:-${ROOT_DIR}/data/outputs_remote/bon_kitchen_$(date +%Y%m%d_%H%M%S)}"
+RUN_ROOT="${RUN_ROOT:-${ROOT_DIR}/data/outputs_remote/bon_kitchen_${VALUE_METHOD}_$(date +%Y%m%d_%H%M%S)}"
 mkdir -p "${RUN_ROOT}"
 
 for worker_id in "${!GPUS[@]}"; do
     gpu="${GPUS[$worker_id]}"
     window="gpu${gpu}"
-    worker_cmd="bash '${SCRIPT_PATH}' --worker '${gpu}' '${worker_id}' '${RUN_ROOT}'; exec zsh"
+    printf -v worker_cmd 'TASK_IDS=%q bash %q %q --worker %q %q %q; exec zsh' \
+        "${TASK_IDS}" "${SCRIPT_PATH}" "${VALUE_METHOD}" "${gpu}" "${worker_id}" "${RUN_ROOT}"
     if (( worker_id == 0 )); then
         tmux new-session -d -s "${SESSION}" -n "${window}" "${worker_cmd}"
     else
@@ -98,6 +107,6 @@ for worker_id in "${!GPUS[@]}"; do
     fi
 done
 
-printf 'Started %s jobs in tmux session %s.\n' "$(( ${#TASK_IDS[@]} * ${#SEEDS[@]} ))" "${SESSION}"
+printf 'Started %s jobs in tmux session %s.\n' "$(( ${#tasks[@]} * ${#SEEDS[@]} ))" "${SESSION}"
 printf 'Run root: %s\n' "${RUN_ROOT}"
 printf 'Attach: tmux attach -t %s\n' "${SESSION}"

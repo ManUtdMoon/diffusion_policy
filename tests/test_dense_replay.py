@@ -43,6 +43,8 @@ class DenseReplayTest(unittest.TestCase):
             success = offset == 0
             reward = gamma ** (L - 1 - t) if success and last == L - 1 else 0.
             self.assertAlmostEqual(batch['rewards'][row].item(), reward)
+            self.assertEqual(batch['discounts'][row].item(), gamma ** d)
+            self.assertEqual(batch['dones'][row].item(), success and last == L - 1)
             self.assertEqual(batch['terminated'][row].item(), success and last == L - 1)
             self.assertEqual(batch['truncated'][row].item(), (not success) and last == L - 1)
             self.assertEqual(batch['rtg'][row].item(), float(success))
@@ -55,6 +57,8 @@ class DenseReplayTest(unittest.TestCase):
         self.assertEqual(batch['next_obs_emb'].shape, (8, 1))
         self.assertEqual(batch['actions'].shape, (8, 5, 1))
         self.assertEqual(batch['rewards'].dtype, torch.float32)
+        self.assertEqual(batch['discounts'].dtype, torch.float32)
+        self.assertEqual(batch['dones'].dtype, torch.bool)
         replay.add_episode(make_episode(100, 2, False))
         self.assertTrue((replay.sample(512)['obs_emb'] >= 100).any())
 

@@ -18,6 +18,7 @@ class ReplayProbe:
     """Exercise the MC consumer with a fixed real window from the last submission."""
     def __init__(self, n_obs_steps, n_action_steps, gamma, device, buffer_size):
         self.horizon = n_action_steps
+        self.gamma = gamma
         self.device = device
 
     def add_episode(self, episode):
@@ -30,6 +31,8 @@ class ReplayProbe:
         self.window = dict(obs_emb=steps['obs_emb'][0], next_obs_emb=steps['obs_emb'][end + 1],
                            actions=steps['actions'][:self.horizon], valid_steps=np.int64(self.horizon),
                            rewards=np.float32(0), terminated=steps['terminated'][end],
+                           discounts=np.float32(self.gamma ** self.horizon),
+                           dones=steps['terminated'][end],
                            truncated=steps['truncated'][end], rtg=steps['rtg'][0])
 
     def sample(self, batch_size):
@@ -74,6 +77,7 @@ class KitchenWorkspaceTest(unittest.TestCase):
         OmegaConf.register_new_resolver('eval', eval, replace=True)
         with hydra.initialize_config_dir(version_base=None, config_dir=str(Path('zprl/config').resolve())):
             cfg = hydra.compose(config_name='train_online_bon_kitchen_workspace', overrides=[
+                'policy.value_method=mc',
                 'online_task.task_ids=1', 'online_task.n_envs=2', 'online_task.env_runner.n_envs=1',
                 'online_task.env_runner.n_test=1', 'online_task.env_runner.max_steps=6',
                 'online_task.env_runner.success_required_steps=7', 'training.num_steps=8',

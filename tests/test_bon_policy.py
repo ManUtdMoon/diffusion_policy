@@ -72,6 +72,47 @@ class BoNPolicyTest(unittest.TestCase):
         torch.testing.assert_close(selected['action'], 10 - 3 * selected['naction'])
         self.assertFalse(selected['q'].requires_grad)
 
+    def test_iql_expectile_chunk_backup_and_target_update(self):
+        critic = BoNCritic(obs_dim=1, action_dim=1, n_action_steps=2, hidden_dim=8,
+                           value_method='iql', target_update_rate=0.25)
+        for target, online in zip(critic.target_q.parameters(), critic.q.parameters()):
+            torch.testing.assert_close(target, online)
+            self.assertFalse(target.requires_grad)
+        # V(s) = s and target Q heads predict 2 and 3 for each replay action.
+        critic.v = nn.Linear(1, 1)
+        with torch.no_grad():
+            critic.v.weight.fill_(1.)
+            critic.v.bias.zero_()
+            critic.target_q.net[-1].bias[:, 0, 0] = torch.tensor([2., 3.])
+        batch = dict(obs_emb=torch.tensor([[0.], [2.], [3.]], requires_grad=True),
+                     next_obs_emb=torch.tensor([[8.], [10.], [12.]], requires_grad=True),
+                     actions=torch.zeros(3, 2, 1, requires_grad=True),
+                     rewards=torch.tensor([0., 1., 0.]), discounts=torch.tensor([0.25, 0.5, 0.5]),
+                     dones=torch.tensor([False, True, False]))
+        v_loss, info = critic.compute_value_loss(batch)
+        self.assertEqual(info['v_target'].item(), 2.)
+        torch.testing.assert_close(v_loss, torch.tensor((0.75 * 4 + 0.25) / 3))
+        v_loss.backward()
+        self.assertTrue(all(p.grad is None for p in critic.q.parameters()))
+        torch.testing.assert_close(critic.v.bias.grad, torch.tensor([-2.5 / 3]))
+        critic.zero_grad()
+
+        # Targets are [0.5**2 * 8, 1, 0.5 * 12] for continuing, successful and timed-out chunks.
+        q_loss, info = critic.compute_critic_loss(batch)
+        torch.testing.assert_close(info['q_target'], torch.tensor(3.))
+        torch.testing.assert_close(q_loss, torch.tensor(41. / 3))
+        q_loss.backward()
+        self.assertTrue(all(p.grad is None for p in critic.v.parameters()))
+        self.assertTrue(all(p.grad is None for p in critic.target_q.parameters()))
+        for key in ('obs_emb', 'next_obs_emb', 'actions'):
+            self.assertIsNone(batch[key].grad)
+        optimizer = critic.get_optimizer(0.01)['q_optimizer']
+        optimizer.step()
+        old_target = critic.target_q.net[-1].bias.detach().clone()
+        critic.update_target_q()
+        torch.testing.assert_close(critic.target_q.net[-1].bias,
+                                   0.75 * old_target + 0.25 * critic.q.net[-1].bias)
+
     def test_selection_uses_lower_q_for_each_candidate(self):
         critic = BoNCritic(obs_dim=1, action_dim=1, n_action_steps=2)
         policy = BoNPolicy(FixedCandidates(), critic, num_candidates=2)

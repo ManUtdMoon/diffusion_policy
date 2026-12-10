@@ -28,6 +28,8 @@ class DenseBatch(TypedDict):
     actions: torch.Tensor       # [B, H, A], right-pad with the final real action
     valid_steps: torch.Tensor   # [B], real length of each window
     rewards: torch.Tensor       # [B], discounted sum over valid steps
+    discounts: torch.Tensor     # [B], gamma ** valid_steps for bootstrapping
+    dones: torch.Tensor         # [B], bool; only true termination masks the bootstrap
     terminated: torch.Tensor    # [B], bool at window end
     truncated: torch.Tensor     # [B], bool at window end
     rtg: torch.Tensor           # [B], return from window start
@@ -160,10 +162,14 @@ class DenseEpisodeReplayBuffer:
         obs_idx = torch.maximum(t[:, None] - lags, start) % self.buffer_size
         next_obs_idx = torch.maximum(last[:, None] + 1 - lags, start) % self.buffer_size
         last_slots = last % self.buffer_size
+        terminated = d['terminated'][last_slots]
+        truncated = d['truncated'][last_slots]
 
         return dict(
             obs_emb=d['obs_emb'][obs_idx].flatten(1),
             next_obs_emb=d['obs_emb'][next_obs_idx].flatten(1),
             actions=d['actions'][idx % self.buffer_size], valid_steps=valid, rewards=rewards,
-            terminated=d['terminated'][last_slots], truncated=d['truncated'][last_slots],
+            discounts=self.gamma ** valid.to(rewards.dtype),
+            dones=terminated.bool(),
+            terminated=terminated, truncated=truncated,
             rtg=d['rtg'][slots])

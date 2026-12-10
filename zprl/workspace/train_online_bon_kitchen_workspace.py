@@ -154,7 +154,9 @@ class TrainOnlineBoNKitchenWorkspace(BaseWorkspace):
                     filter_fn=lambda key, value: True
                 )
             )
-            self.q_optimizer = self.critic.get_optimizer(train.q_lr)['q_optimizer']
+            optimizers = self.critic.get_optimizer(train.q_lr)
+            self.q_optimizer = optimizers['q_optimizer']
+            self.v_optimizer = optimizers.get('v_optimizer')
             replay = DenseEpisodeReplayBuffer(
                 n_obs_steps, n_action_steps, cfg.single_gamma,
                 device=self.policy.device, buffer_size=train.buffer_size
@@ -208,12 +210,23 @@ class TrainOnlineBoNKitchenWorkspace(BaseWorkspace):
                     for _ in tqdm.trange(target_updates - self.global_update, desc='Updating Q', leave=False,
                                          disable=train.debug, mininterval=train.tqdm_interval_sec):
                         batch = replay.sample(train.batch_size)
+                        if self.v_optimizer is not None:
+                            v_loss, v_info = self.critic.compute_value_loss(batch)
+                            self.v_optimizer.zero_grad()
+                            v_loss.backward()
+                            torch.nn.utils.clip_grad_norm_(self.critic.v.parameters(), train.max_grad_norm)
+                            self.v_optimizer.step()
                         loss, info = self.critic.compute_critic_loss(batch)
                         self.q_optimizer.zero_grad()
                         loss.backward()
-                        norm = torch.nn.utils.clip_grad_norm_(self.critic.parameters(), train.max_grad_norm)
+                        norm = torch.nn.utils.clip_grad_norm_(self.critic.q.parameters(), train.max_grad_norm)
                         self.q_optimizer.step()
+                        if self.v_optimizer is not None:
+                            self.critic.update_target_q()
                         self.global_update += 1
+                    if self.v_optimizer is not None:
+                        record['loss/v_loss'] = v_loss.item()
+                        info.update(v_info)
                     record.update({f'info/{key}': value.item() for key, value in info.items()})
                     record.update({'loss/critic_loss': loss.item(), 'loss/q_grad_norm': norm.item()})
 

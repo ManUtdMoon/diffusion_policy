@@ -96,11 +96,14 @@ class ValueNet(nn.Module):
 
         self.net = nn.Sequential(
             layer_init(nn.Linear(input_dim, hidden_dim)),
-            nn.GELU(),
+            nn.LayerNorm(hidden_dim),
+            nn.Tanh(),
             layer_init(nn.Linear(hidden_dim, hidden_dim)),
-            nn.GELU(),
+            nn.LayerNorm(hidden_dim),
+            nn.Tanh(),
             layer_init(nn.Linear(hidden_dim, hidden_dim)),
-            nn.GELU(),
+            nn.LayerNorm(hidden_dim),
+            nn.Tanh(),
             layer_init(nn.Linear(hidden_dim, 1), std=1.0)
         )
 
