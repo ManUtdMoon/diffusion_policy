@@ -16,7 +16,7 @@ import torch
 import tqdm
 import wandb
 
-from zprl.buffer.dense_episode_replay_buffer import DenseEpisode, DenseEpisodeReplayBuffer
+from zprl.buffer.dense_episode_replay_buffer import DenseEpisode, TaskBucketDenseEpisodeReplayBuffer
 from zprl.common.json_logger import JsonLogger
 from zprl.common.task_language import load_task_language, resolve_task_language_shape
 from zprl.env.kitchen.kitchen_image_wrapper import (
@@ -157,9 +157,14 @@ class TrainOnlineBoNKitchenWorkspace(BaseWorkspace):
             optimizers = self.critic.get_optimizer(train.q_lr)
             self.q_optimizer = optimizers['q_optimizer']
             self.v_optimizer = optimizers.get('v_optimizer')
-            replay = DenseEpisodeReplayBuffer(
+            task_ids = task.task_ids
+            if task_ids is None:
+                task_ids = [spec.task_id for spec in task.tasks.values()]
+            elif isinstance(task_ids, int):
+                task_ids = [task_ids]
+            replay = TaskBucketDenseEpisodeReplayBuffer(
                 n_obs_steps, n_action_steps, cfg.single_gamma,
-                device=self.policy.device, buffer_size=train.buffer_size
+                device=self.policy.device, buffer_size=train.buffer_size, task_ids=task_ids
             )
             progress = stack.enter_context(
                 tqdm.tqdm(
@@ -249,7 +254,7 @@ class TrainOnlineBoNKitchenWorkspace(BaseWorkspace):
                 })
                 logger.log(record)
                 wandb_run.log(record, step=self.global_step * n_action_steps)
-                self.save_checkpoint(tag=f'step_{self.global_step}', use_thread=False)
+                # self.save_checkpoint(tag=f'step_{self.global_step}', use_thread=False)
 
     def _evaluate(self, runner, policy, baseline_score=None):
         # Use repeatable policy noise without advancing the collection RNG.

@@ -1,6 +1,7 @@
 """Bounded dense replay with whole-episode FIFO eviction."""
 
 from collections import deque
+import random
 from typing import NamedTuple, TypedDict
 
 import numpy as np
@@ -173,3 +174,40 @@ class DenseEpisodeReplayBuffer:
             dones=terminated.bool(),
             terminated=terminated, truncated=truncated,
             rtg=d['rtg'][slots])
+
+
+class TaskBucketDenseEpisodeReplayBuffer:
+    """Split the slot budget across tasks, each with its own whole-episode FIFO."""
+
+    def __init__(self, n_obs_steps: int, n_action_steps: int, gamma: float,
+                 device: torch.device, task_ids, buffer_size: int = 500_000):
+        if not task_ids or len(set(task_ids)) != len(task_ids):
+            raise ValueError('Expected a nonempty sequence of unique task IDs')
+        slots, extra = divmod(buffer_size, len(task_ids))
+        if slots < 2:
+            raise ValueError('buffer_size must allow at least two slots per task')
+        self.buckets = {
+            task_id: DenseEpisodeReplayBuffer(n_obs_steps, n_action_steps, gamma, device,
+                                              buffer_size=slots + (i < extra))
+            for i, task_id in enumerate(task_ids)
+        }
+
+    def size(self):
+        return sum(bucket.size() for bucket in self.buckets.values())
+
+    def add_episode(self, episode: DenseEpisode) -> None:
+        self.buckets[episode['task_id']].add_episode(episode)
+
+    def sample(self, batch_size: int) -> DenseBatch:
+        """Split the batch evenly among nonempty buckets; draw uniform starts within each."""
+        buckets = [bucket for bucket in self.buckets.values() if bucket.size()]
+        if not buckets or batch_size < 1:
+            raise ValueError('Sampling requires a completed episode and a positive batch size')
+        per_task, extra = divmod(batch_size, len(buckets))
+        counts = [per_task] * len(buckets)
+        for i in random.sample(range(len(buckets)), extra):
+            counts[i] += 1
+        batches = [bucket.sample(count) for bucket, count in zip(buckets, counts) if count]
+        if len(batches) == 1:
+            return batches[0]
+        return {key: torch.cat([batch[key] for batch in batches]) for key in batches[0]}

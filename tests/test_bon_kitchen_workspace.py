@@ -16,7 +16,8 @@ from zprl.workspace.train_online_bon_kitchen_workspace import PendingEpisode, pr
 
 class ReplayProbe:
     """Exercise the MC consumer with a fixed real window from the last submission."""
-    def __init__(self, n_obs_steps, n_action_steps, gamma, device, buffer_size):
+    def __init__(self, n_obs_steps, n_action_steps, gamma, device, buffer_size, task_ids):
+        assert task_ids == [1]
         self.horizon = n_action_steps
         self.gamma = gamma
         self.device = device
@@ -84,7 +85,7 @@ class KitchenWorkspaceTest(unittest.TestCase):
                 'training.training_freq=6', 'training.utd=0.5', 'training.batch_size=4',
                 'training.debug=True', 'logging.mode=disabled'])
         with tempfile.TemporaryDirectory() as directory, patch(
-                'zprl.workspace.train_online_bon_kitchen_workspace.DenseEpisodeReplayBuffer', ReplayProbe):
+                'zprl.workspace.train_online_bon_kitchen_workspace.TaskBucketDenseEpisodeReplayBuffer', ReplayProbe):
             ws = hydra.utils.get_class(cfg._target_)(cfg, output_dir=directory)
             ws.run()
             records = [json.loads(line) for line in (Path(directory) / 'logs.json.txt').read_text().splitlines()]

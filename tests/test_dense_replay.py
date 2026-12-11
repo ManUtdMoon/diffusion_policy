@@ -4,7 +4,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from zprl.buffer.dense_episode_replay_buffer import DenseEpisodeReplayBuffer
+from zprl.buffer.dense_episode_replay_buffer import DenseEpisodeReplayBuffer, TaskBucketDenseEpisodeReplayBuffer
 
 
 def make_episode(offset, length, success, task_id=1):
@@ -206,6 +206,42 @@ class DenseReplayTest(unittest.TestCase):
             for key, value in actual.items():
                 self.assertEqual(value.device.type, 'cuda')
                 torch.testing.assert_close(value.cpu(), expected[key])
+
+
+class TaskBucketDenseReplayTest(unittest.TestCase):
+    def test_eviction_stays_in_task_and_success_and_failure_share_fifo(self):
+        replay = TaskBucketDenseEpisodeReplayBuffer(2, 3, 0.5, 'cpu', [1, 7], buffer_size=15)
+        self.assertEqual([bucket.buffer_size for bucket in replay.buckets.values()], [8, 7])
+        replay.add_episode(make_episode(100, 6, True, task_id=7))
+        replay.add_episode(make_episode(0, 3, True, task_id=1))
+        replay.add_episode(make_episode(10, 3, False, task_id=1))
+        replay.add_episode(make_episode(20, 2, False, task_id=1))
+        self.assertEqual(replay.size(), 11)
+        with self.assertRaises(ValueError):
+            replay.add_episode(make_episode(200, 7, False, task_id=7))
+        batch = replay.sample(2048)
+        last_obs = batch['obs_emb'][:, -1]
+        self.assertEqual(set(last_obs.tolist()), {10, 11, 12, 20, 21, *range(100, 106)})
+        self.assertEqual((last_obs >= 100).sum().item(), 1024)
+        torch.testing.assert_close(batch['actions'][:, 0, 0], -last_obs)
+        torch.testing.assert_close(batch['next_obs_emb'][:, -1], last_obs + batch['valid_steps'])
+        torch.testing.assert_close(batch['rtg'], (last_obs >= 100).float())
+
+    def test_balanced_batches_skip_empty_tasks_and_handle_remainders(self):
+        replay = TaskBucketDenseEpisodeReplayBuffer(1, 3, 1., 'cpu', [3, 7, 9], buffer_size=60)
+        with self.assertRaises(ValueError):
+            replay.sample(8)
+        replay.add_episode(make_episode(300, 1, False, task_id=3))
+        self.assertEqual(replay.sample(8)['obs_emb'].flatten().tolist(), [300.] * 8)
+        replay.add_episode(make_episode(700, 15, True, task_id=7))
+        replay.add_episode(make_episode(900, 2, True, task_id=9))
+        for batch_size in (1, 2, 3, 5, 256):
+            batch = replay.sample(batch_size)
+            task_ids = batch['obs_emb'][:, 0].long() // 100
+            counts = [(task_ids == task_id).sum().item() for task_id in (3, 7, 9)]
+            self.assertEqual(sum(counts), batch_size)
+            self.assertLessEqual(max(counts) - min(counts), 1)
+            self.assertTrue(all(len(values) == batch_size for values in batch.values()))
 
 
 if __name__ == '__main__':
