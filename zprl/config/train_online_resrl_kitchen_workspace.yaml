@@ -1,0 +1,65 @@
+defaults:
+  - online_task: kitchen_image
+  - _self_
+
+name: train_online_resrl_kitchen_workspace
+_target_: zprl.workspace.train_online_resrl_kitchen_workspace.TrainOnlineResRLKitchenWorkspace
+task_name: ${online_task.name}
+exp_name: default
+n_obs_steps: 1
+n_action_steps: 5
+single_gamma: 0.99
+
+res_policy:
+  _target_: zprl.policy.residue_policy.ResiduePolicy
+  actor_input: obs_action
+  hidden_dim: 512
+  log_std_min: -10.0
+  log_std_max: 2.0
+  gamma: ${eval:"${single_gamma}**${n_action_steps}"}
+  tau: 0.005
+  init_alpha: 0.001
+  auto_alpha: true
+  res_scale: ${training.res_scale}
+  num_qs: 2
+  num_subset: 2
+  q_ent: false
+  critic_action_input: exec
+  target_clip: null
+
+training:
+  device: cuda:0
+  seed: 0
+  debug: false
+  batch_size: 256
+  buffer_size: 500000  # Dense slots including terminal frames, split across tasks.
+  policy_lr: 1e-4
+  q_lr: 1e-4
+  max_grad_norm: 50.0
+  policy_freq: 2
+  target_freq: 1
+  res_scale: 0.05
+  learning_start: ${training.training_freq}  # Collect one round with BC alone.
+  prog_explore: 0
+  n_envs: ${online_task.n_envs}
+  num_steps: 100000
+  training_freq: 5000
+  utd: 4.0
+  tqdm_interval_sec: 1.0
+
+logging:
+  project: kitchen_online
+  mode: online
+  name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}
+  tags: ["${name}", "${task_name}", "${exp_name}"]
+  id: null
+  group: null
+
+hydra:
+  job:
+    override_dirname: ${name}
+  run:
+    dir: data/outputs_remote/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+  sweep:
+    dir: data/outputs_remote/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    subdir: ${hydra.job.num}

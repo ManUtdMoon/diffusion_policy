@@ -6,6 +6,7 @@ from typing import NamedTuple, TypedDict
 
 import numpy as np
 import torch
+from stable_baselines3.common.type_aliases import ReplayBufferSamples
 
 
 class EpisodeSteps(TypedDict):
@@ -211,3 +212,40 @@ class TaskBucketDenseEpisodeReplayBuffer:
         if len(batches) == 1:
             return batches[0]
         return {key: torch.cat([batch[key] for batch in batches]) for key in batches[0]}
+
+
+class ResRLDenseEpisodeReplayBuffer:
+    """Sample aligned residual, BC and next BC windows from task-balanced replay."""
+
+    def __init__(self, n_obs_steps, n_action_steps, gamma, device, task_ids, buffer_size=500_000):
+        self.n_action_steps = n_action_steps
+        self.storage = TaskBucketDenseEpisodeReplayBuffer(
+            n_obs_steps, n_action_steps, gamma, device, task_ids, buffer_size)
+
+    def size(self):
+        return self.storage.size()
+
+    def add_episode(self, episode):
+        steps = episode['steps']
+        base = steps['base_actions']
+        residual = steps['res_actions']
+        length = len(steps['rewards'])
+        if not length or base.ndim != 2 or len(base) != length or residual.shape != base.shape:
+            raise ValueError('Expected one aligned BC action and residual per control step')
+
+        # Shifting by H within the episode lets the same dense gather produce
+        # both [t, t+H) and [t+H, t+2H), including padding at the final action.
+        next_base = base[np.minimum(np.arange(length) + self.n_action_steps, length - 1)]
+        actions = np.concatenate([residual, base, next_base], axis=-1)
+        self.storage.add_episode(dict(episode, steps=dict(steps, actions=actions)))
+
+    def sample(self, batch_size) -> ReplayBufferSamples:
+        batch = self.storage.sample(batch_size)
+        # ResiduePolicy expects three contiguous, time-major flattened chunks.
+        actions = torch.cat([chunk.flatten(1) for chunk in batch['actions'].chunk(3, dim=-1)], dim=1)
+        # There is no collected BC plan beyond the Kitchen time limit.
+        dones = batch['terminated'] | batch['truncated']
+        return ReplayBufferSamples(
+            observations=batch['obs_emb'], actions=actions,
+            next_observations=batch['next_obs_emb'], dones=dones.float().unsqueeze(1),
+            rewards=batch['rewards'].unsqueeze(1), discounts=batch['discounts'].unsqueeze(1))
