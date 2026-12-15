@@ -1,0 +1,65 @@
+defaults:
+  - online_task: kitchen_image
+  - _self_
+
+name: train_online_dsrl_kitchen_workspace
+_target_: zprl.workspace.train_online_dsrl_kitchen_workspace.TrainOnlineDSRLKitchenWorkspace
+task_name: ${online_task.name}
+exp_name: default
+n_obs_steps: 1
+n_action_steps: 5
+n_noise_steps: 1
+single_gamma: 0.99
+# Scale training workers and budgets together. Evaluation keeps online_task.n_envs.
+budget_scale: ${eval:"1 if isinstance(${online_task.task_ids}, int) else len(${online_task.task_ids} or ${oc.dict.keys:online_task.tasks})"}
+
+noise_policy:
+  _target_: zprl.policy.noise_policy.NoisePolicy
+  hidden_dim: 1024
+  log_std_min: -20.0
+  log_std_max: 2.0
+  gamma: ${eval:"${single_gamma}**${n_action_steps}"}
+  tau: 0.005
+  init_alpha: 0.01
+  auto_alpha: true
+  target_entropy: 0.0
+  num_qs: 10
+  num_subset: 2
+
+training:
+  device: cuda:0
+  seed: 0
+  debug: false
+  batch_size: 256
+  buffer_size: ${eval:"100000 * ${budget_scale}"}  # Decision slots including terminal frames.
+  policy_lr: 1e-4
+  q_lr: 3e-4
+  max_grad_norm: 50.0
+  policy_freq: 10
+  target_freq: 1
+  noise_scale: 1.5
+  learning_start: ${training.training_freq}  # One round with clipped Gaussian noise.
+  n_envs_per_task: 10
+  n_envs: ${eval:"${training.n_envs_per_task} * ${budget_scale}"}
+  num_steps: ${eval:"100000 * ${budget_scale}"}
+  training_freq: ${eval:"5000 * ${budget_scale}"}
+  utd: 4.0
+  save_checkpoint: false  # Optional final noise policy and optimizer states.
+  tqdm_interval_sec: 1.0
+
+logging:
+  project: kitchen_online
+  mode: online
+  name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}
+  tags: ["${name}", "${task_name}", "${exp_name}"]
+  id: null
+  group: null
+
+hydra:
+  job:
+    override_dirname: ${name}
+  run:
+    dir: data/outputs_remote/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+  sweep:
+    dir: data/outputs_remote/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    subdir: ${hydra.job.num}
