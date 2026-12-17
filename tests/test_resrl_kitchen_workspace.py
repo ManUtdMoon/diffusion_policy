@@ -76,7 +76,7 @@ class KitchenResRLTest(unittest.TestCase):
         OmegaConf.register_new_resolver('eval', eval, replace=True)
         with hydra.initialize_config_dir(version_base=None, config_dir=str(Path('zprl/config').resolve())):
             cfg = hydra.compose(config_name='train_online_resrl_kitchen_workspace', overrides=[
-                'online_task.n_envs=2', 'online_task.env_runner.n_envs=1',
+                'online_task.task_ids=[2,3]', 'training.n_envs_per_task=1', 'online_task.env_runner.n_envs=1',
                 'online_task.env_runner.n_test=1', 'online_task.env_runner.max_steps=6',
                 'online_task.env_runner.success_required_steps=7', 'training.num_steps=8',
                 'training.training_freq=6', 'training.utd=0.5', 'training.batch_size=4',
@@ -89,7 +89,12 @@ class KitchenResRLTest(unittest.TestCase):
             self.assertEqual([r['info/res_ratio'] for r in records[1:]], [0., 1.])
             self.assertEqual([r['info/pending_lengths'] for r in records[1:]], [[5, 5], [0, 0]])
             self.assertEqual((ws.num_episodes, ws.control_steps), (4, 24))
+            for task_id in [2, 3]:
+                for key, expected in [('chunk_step', [3, 4]), ('control_steps', [11, 12]),
+                                      ('num_episodes', [1, 2]), ('num_successes', [0, 0])]:
+                    self.assertEqual([r[f'info/task-{task_id}_{key}'] for r in records[1:]], expected)
             self.assertFalse(any(p.requires_grad for p in ws.policy.base_policy.parameters()))
+            ws.save_checkpoint(tag='step_8', use_thread=False)
             with ws.get_checkpoint_path('step_8').open('rb') as file:
                 payload = torch.load(file, map_location='cpu', pickle_module=dill)
             states = payload['state_dicts']

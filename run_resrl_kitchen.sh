@@ -4,20 +4,30 @@ set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_PATH="${ROOT_DIR}/run_resrl_kitchen.sh"
-SESSION="${SESSION:-resrl-kitchen}"
 GPUS=(0 1 2 3)
 SEEDS=(40 50 60)
 RES_SCALES=(0.075)
 CRITIC_ACTION_INPUTS=(exec)
-# 0 knob1, 1 light, 2 sdoor, 3 ldoor, 4 micro. Use TASK_IDS=null for a joint run.
-TASK_IDS="${TASK_IDS:-0 2 3}"
+# 0 knob1, 1 light, 2 sdoor, 3 ldoor, 4 micro. Use TASK_IDS=null for all five.
+if [[ "${1:-}" == --pairs ]]; then
+    shift
+    SESSION="${SESSION:-resrl-kitchen-fixed-pairs}"
+    TASK_IDS='[3,4] [0,3] [0,1] [0,2] [0,4] [1,2] [1,3] [1,4] [2,3] [2,4]'
+else
+    SESSION="${SESSION:-resrl-kitchen-fixed}"
+    TASK_IDS="${TASK_IDS:-2 3 [2,3]}"
+fi
 read -r -a tasks <<< "${TASK_IDS}"
 
 run_job() {
     local gpu="$1" run_root="$2" task_ids="$3" seed="$4" res_scale="$5" critic_action_input="$6"
     local setting="scale_${res_scale}_${critic_action_input}"
     local task_tag="task_${task_ids}"
-    [[ "${task_ids}" == "null" ]] && task_tag=task_all
+    if [[ "${task_ids}" =~ ^\[([0-4]),([0-4])\]$ ]]; then
+        task_tag="task_${BASH_REMATCH[1]}_${BASH_REMATCH[2]}"
+    elif [[ "${task_ids}" == "null" ]]; then
+        task_tag=task_all
+    fi
     local job_dir="${run_root}/${setting}/${task_tag}/seed_${seed}"
     local cmd=(
         python train.py --config-name=train_online_resrl_kitchen_workspace
@@ -26,7 +36,7 @@ run_job() {
         "res_policy.critic_action_input=${critic_action_input}"
         "training.device=cuda:${gpu}"
         "training.seed=${seed}"
-        "exp_name=resrl-e200-${setting}-${task_tag}"
+        "exp_name=resrl-e200-fixed-${setting}-${task_tag}"
         "hydra.run.dir=${job_dir}"
     )
     if [[ "$dry_run" == true ]]; then
@@ -95,10 +105,10 @@ case "${1:-}" in
     --worker) run_worker "$2" "$3" "$4"; exit $? ;;
     --dry-run) dry_run=true ;;
     "") ;;
-    *) echo "Usage: $0 [--dry-run]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--pairs] [--dry-run]" >&2; exit 2 ;;
 esac
 
-RUN_ROOT="${RUN_ROOT:-${ROOT_DIR}/data/outputs_remote/resrl_kitchen_$(date +%Y%m%d_%H%M%S)}"
+RUN_ROOT="${RUN_ROOT:-${ROOT_DIR}/data/outputs_remote/resrl_kitchen_fixed_$(date +%Y%m%d_%H%M%S)}"
 if [[ "$dry_run" == false ]]; then
     if ! command -v tmux >/dev/null 2>&1; then
         echo "tmux is required."

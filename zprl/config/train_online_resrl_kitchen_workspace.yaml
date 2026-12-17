@@ -9,6 +9,8 @@ exp_name: default
 n_obs_steps: 1
 n_action_steps: 5
 single_gamma: 0.99
+# Scale training workers and budgets together. Evaluation keeps online_task.n_envs.
+budget_scale: ${eval:"1 if isinstance(${online_task.task_ids}, int) else len(${online_task.task_ids} or ${oc.dict.keys:online_task.tasks})"}
 
 res_policy:
   _target_: zprl.policy.residue_policy.ResiduePolicy
@@ -32,7 +34,7 @@ training:
   seed: 0
   debug: false
   batch_size: 256
-  buffer_size: 500000  # Dense slots including terminal frames, split across tasks.
+  buffer_size: ${eval:"500000 * ${budget_scale}"}  # Dense slots including terminal frames, split across tasks.
   policy_lr: 1e-4
   q_lr: 1e-4
   max_grad_norm: 50.0
@@ -41,9 +43,10 @@ training:
   res_scale: 0.05
   learning_start: ${training.training_freq}  # Collect one round with BC alone.
   prog_explore: 0
-  n_envs: ${online_task.n_envs}
-  num_steps: 100000
-  training_freq: 5000
+  n_envs_per_task: 10  # Leave room for the 25 evaluation renderers and dense replay on 24 GiB.
+  n_envs: ${eval:"${training.n_envs_per_task} * ${budget_scale}"}
+  num_steps: ${eval:"100000 * ${budget_scale}"}
+  training_freq: ${eval:"5000 * ${budget_scale}"}
   utd: 4.0
   tqdm_interval_sec: 1.0
 

@@ -20,7 +20,7 @@ from zprl.buffer.dense_episode_replay_buffer import ResRLDenseEpisodeReplayBuffe
 from zprl.common.json_logger import JsonLogger
 from zprl.common.task_language import load_task_language, resolve_task_language_shape
 from zprl.env.kitchen.kitchen_image_wrapper import (
-    KitchenEarlyStopWrapper, KitchenImageWrapper, kitchen_action_space)
+    KitchenEarlyStopWrapper, KitchenImageWrapper, kitchen_action_space, select_kitchen_tasks)
 from zprl.gym_util.async_vector_env import AsyncVectorEnv
 from zprl.gym_util.multistep_wrapper import MultiStepWrapper
 from zprl.policy.residue_policy import SumPolicy
@@ -91,6 +91,10 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
             raise ValueError('Expected positive collection and batch sizes and nonnegative UTD')
         if train.training_freq % train.n_envs or train.num_steps % train.n_envs:
             raise ValueError('training_freq and num_steps must be multiples of n_envs for full-batch collection')
+        tasks = select_kitchen_tasks(task.tasks, task.task_ids)
+        task_ids = [spec.task_id for spec in tasks.values()]
+        if len(task_ids) * train.n_envs_per_task != train.n_envs:
+            raise ValueError('Expected one fixed group of training environments per active task')
 
         # Load the frozen BC and configure the residual actor and critics.
         with open(task.base_ckpt, 'rb') as file:
@@ -124,9 +128,9 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
         shape_meta = OmegaConf.to_container(task.shape_meta, resolve=True)
         shape_meta['obs']['lang_emb']['shape'] = [manifest['embedding_dim']]
 
-        def env_fn(seed):
+        def env_fn(seed, task_id):
             env = KitchenImageWrapper(
-                shape_meta=shape_meta, tasks=task.tasks, task_ids=task.task_ids,
+                shape_meta=shape_meta, tasks=task.tasks, task_ids=task_id,
                 dataset_root=task.dataset_root, lang_model=task.lang_model,
                 embedding_dir=task.language.embedding_dir, camera=task.camera,
                 max_steps=env_cfg.max_steps, success_required_steps=env_cfg.success_required_steps,
@@ -145,7 +149,8 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
                 for key, meta in shape_meta['obs'].items()})
             return MultiStepWrapper(env, n_obs_steps, n_action_steps)
 
-        env_fns = [partial(env_fn, train.seed + i) for i in range(train.n_envs)]
+        env_fns = [partial(env_fn, train.seed + i, task_ids[i // train.n_envs_per_task])
+                   for i in range(train.n_envs)]
         with ExitStack() as stack:
             envs = AsyncVectorEnv(env_fns, dummy_env_fn=dummy_env_fn, context='spawn')
             stack.callback(envs.close)
@@ -168,11 +173,6 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
             self.q_optimizer = optimizers['q_optimizer']
             self.actor_optimizer = optimizers['actor_optimizer']
             self.alpha_optimizer = optimizers['alpha_optimizer']
-            task_ids = task.task_ids
-            if task_ids is None:
-                task_ids = [spec.task_id for spec in task.tasks.values()]
-            elif isinstance(task_ids, int):
-                task_ids = [task_ids]
             replay = ResRLDenseEpisodeReplayBuffer(
                 n_obs_steps, n_action_steps, cfg.single_gamma,
                 device=self.policy.device, buffer_size=train.buffer_size, task_ids=task_ids
@@ -191,6 +191,7 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
             wandb_run.log(record, step=0)
             obs = envs.reset()
             pending = [PendingEpisode() for _ in range(train.n_envs)]
+            task_counts = {task_id: defaultdict(int) for task_id in task_ids}
 
             while self.global_step < train.num_steps:
                 # Collect exactly this round's chunk budget.
@@ -216,10 +217,12 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
                     latest_emb = obs_emb[:, -base.obs_feature_dim:].cpu().numpy()
                     obs, _, dones, infos = envs.step(result['action'].cpu().numpy())
                     for i, info in enumerate(infos):
+                        task_id = int(info['task_id'][-1])
+                        task_counts[task_id]['chunk_step'] += 1
+                        task_counts[task_id]['control_steps'] += info['executed_action_steps']
                         self.control_steps += info['executed_action_steps']
                         pending[i].append(info['dense'], latest_emb[i], base_actions[i], res_actions[i])
                         if dones[i]:
-                            task_id = int(info['task_id'][-1])
                             success = bool(info['episode_success'][-1])
                             replay.add_episode(prepare_episode(
                                 pending[i], base, train.batch_size, cfg.single_gamma, task_id, success))
@@ -238,10 +241,13 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
                 # Evaluate and save at the collection boundary.
                 result = self._evaluate(eval_runner, self.policy, baseline['test/mean_score'])
                 record.update(result)
-                for name, task_spec in task.tasks.items():
-                    results = outcomes[task_spec.task_id]
+                for task_id, counts in task_counts.items():
+                    results = outcomes[task_id]
+                    counts['num_episodes'] += len(results)
+                    counts['num_successes'] += sum(results)
+                    record.update({f'info/task-{task_id}_{key}': value for key, value in counts.items()})
                     if results:
-                        record[f'train/task-{task_spec.task_id}_sr'] = float(np.mean(results))
+                        record[f'train/task-{task_id}_sr'] = float(np.mean(results))
                 lengths = [len(episode) for episode in pending]
                 record.update({
                     'info/global_step': self.global_step * n_action_steps,
