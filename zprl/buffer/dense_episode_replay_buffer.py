@@ -2,7 +2,8 @@
 
 from collections import deque
 import random
-from typing import NamedTuple, TypedDict
+from typing import NamedTuple
+from typing_extensions import NotRequired, TypedDict
 
 import numpy as np
 import torch
@@ -16,6 +17,7 @@ class EpisodeSteps(TypedDict):
     terminated: np.ndarray  # [L], bool
     truncated: np.ndarray   # [L], bool
     rtg: np.ndarray         # [L], discounted to episode end
+    discounts: NotRequired[np.ndarray]  # [L], optional discount per variable-duration decision
 
 
 class DenseEpisode(TypedDict):
@@ -30,7 +32,7 @@ class DenseBatch(TypedDict):
     actions: torch.Tensor       # [B, H, A], right-pad with the final real action
     valid_steps: torch.Tensor   # [B], real length of each window
     rewards: torch.Tensor       # [B], discounted sum over valid steps
-    discounts: torch.Tensor     # [B], gamma ** valid_steps for bootstrapping
+    discounts: torch.Tensor     # [B], stored decision discount or gamma ** valid_steps
     dones: torch.Tensor         # [B], bool; only true termination masks the bootstrap
     terminated: torch.Tensor    # [B], bool at window end
     truncated: torch.Tensor     # [B], bool at window end
@@ -80,8 +82,15 @@ class DenseEpisodeReplayBuffer:
             raise ValueError('Episode length must be at least 1 and length + 1 <= buffer_size')
         entry = EpisodeIndex(task_id=int(episode['task_id']), start=self.pos, length=length)
         steps = {}
+        has_discounts = 'discounts' in episode['steps']
+        if self.data is not None and has_discounts != ('discounts' in self.data):
+            raise ValueError('Episode discount format changed')
         for key in EpisodeSteps.__annotations__:
+            if key == 'discounts' and not has_discounts:
+                continue
             value = np.asarray(episode['steps'][key])
+            if key == 'discounts' and (self.n_action_steps != 1 or value.shape != (length,)):
+                raise ValueError('Decision discounts require one scalar per single-decision window')
             expected_len = span if key == 'obs_emb' else length
             if len(value) != expected_len:
                 raise ValueError(f'Unaligned episode field: {key}')
@@ -171,7 +180,7 @@ class DenseEpisodeReplayBuffer:
             obs_emb=d['obs_emb'][obs_idx].flatten(1),
             next_obs_emb=d['obs_emb'][next_obs_idx].flatten(1),
             actions=d['actions'][idx % self.buffer_size], valid_steps=valid, rewards=rewards,
-            discounts=self.gamma ** valid.to(rewards.dtype),
+            discounts=d['discounts'][slots] if 'discounts' in d else self.gamma ** valid.to(rewards.dtype),
             dones=terminated.bool(),
             terminated=terminated, truncated=truncated,
             rtg=d['rtg'][slots])

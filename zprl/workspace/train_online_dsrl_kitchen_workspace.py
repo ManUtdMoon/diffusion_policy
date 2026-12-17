@@ -39,27 +39,42 @@ class PendingEpisode:
         return sum(chunk[3] for chunk in self.chunks)
 
 
-def prepare_episode(pending, gamma, task_id, episode_success, truncated):
+@torch.no_grad()
+def encode_timeouts(base, infos):
+    """Encode only pre-reset observations from workers that hit the time limit."""
+    indices = [i for i, info in enumerate(infos) if info.get('TimeLimit.truncated', False)]
+    if not indices:
+        return {}
+    frames = [infos[i]['terminal_observation'] for i in indices]
+    obs = {key: torch.from_numpy(np.stack([frame[key] for frame in frames])).to(base.device)
+           for key in frames[0]}
+    return dict(zip(indices, base.encode_obs(obs).cpu().numpy()))
+
+
+def prepare_episode(pending, single_gamma, task_id, episode_success, truncated, terminal_emb=None):
     """One replay step per BC decode, including a partially executed last chunk."""
-    observations, noises, rewards, _ = zip(*pending.chunks)
+    observations, noises, rewards, executed_steps = zip(*pending.chunks)
     length = len(noises)
-    # Both end types mask the backup. Never use the vector env's autoreset
-    # observation for the final slot, and avoid an extra BC encode at the end.
-    obs_emb = np.stack([*observations, np.zeros_like(observations[-1])])
+    if terminal_emb is None:
+        terminal_emb = np.zeros_like(observations[-1])
+    obs_emb = np.stack([*observations, terminal_emb])
+    discounts = np.power(single_gamma, executed_steps, dtype=np.float32)
     ends = np.arange(length) == length - 1
     rtg = np.empty(length, dtype=np.float32)
     value = 0.
     for t in reversed(range(length)):
-        value = rewards[t] + gamma * value
+        value = rewards[t] + discounts[t] * value
         rtg[t] = value
     steps = dict(obs_emb=obs_emb, actions=np.stack(noises), rewards=np.asarray(rewards, dtype=np.float32),
-                 terminated=ends & (not truncated), truncated=ends & truncated, rtg=rtg)
+                 terminated=ends & (not truncated), truncated=ends & truncated, rtg=rtg, discounts=discounts)
     return dict(steps=steps, task_id=task_id, episode_success=episode_success)
 
 
-def noise_batch(batch):
+def noise_batch(batch, bootstrap_at_done='truncated'):
     """The replay action is the normalized noise before scaling and horizon repetition."""
-    done = batch['terminated'] | batch['truncated']
+    done = batch['terminated']
+    if bootstrap_at_done == 'never':
+        done = done | batch['truncated']
     return ReplayBufferSamples(
         observations=batch['obs_emb'], actions=batch['actions'].squeeze(1),
         next_observations=batch['next_obs_emb'], dones=done.float().unsqueeze(1),
@@ -87,8 +102,8 @@ class TrainOnlineDSRLKitchenWorkspace(BaseWorkspace):
             raise ValueError('Expected positive collection and batch sizes and nonnegative UTD')
         if train.training_freq % train.n_envs or train.num_steps % train.n_envs:
             raise ValueError('training_freq and num_steps must be multiples of n_envs for full-batch collection')
-        if min(train.policy_freq, train.target_freq) < 1 or train.learning_start < 0:
-            raise ValueError('Expected positive update frequencies and nonnegative learning_start')
+        if train.bootstrap_at_done not in ('truncated', 'never'):
+            raise ValueError("bootstrap_at_done must be 'truncated' or 'never'")
         tasks = select_kitchen_tasks(task.tasks, task.task_ids)
         task_ids = [spec.task_id for spec in tasks.values()]
         if len(task_ids) * train.n_envs_per_task != train.n_envs:
@@ -110,10 +125,6 @@ class TrainOnlineDSRLKitchenWorkspace(BaseWorkspace):
         base.load_state_dict(payload['state_dicts']['ema_model'])
         del payload
 
-        if base.n_obs_steps != cfg.n_obs_steps or not 1 <= cfg.n_action_steps <= base.horizon - base.n_obs_steps + 1:
-            raise ValueError('Observation history and action chunk must fit the Kitchen BC checkpoint')
-        if cfg.n_noise_steps < 1 or base.horizon % cfg.n_noise_steps or train.noise_scale <= 0:
-            raise ValueError('n_noise_steps must divide the BC horizon and noise_scale must be positive')
         base.to(train.device).requires_grad_(False).eval()
         self.noise_policy = hydra.utils.instantiate(
             cfg.noise_policy, obs_dim=base.obs_feature_dim * base.n_obs_steps,
@@ -212,6 +223,7 @@ class TrainOnlineDSRLKitchenWorkspace(BaseWorkspace):
                         result = self.policy.predict_train_action(
                             obs_emb, perturb=self.global_step >= train.learning_start)
                     obs, rewards, dones, infos = envs.step(result['action'].cpu().numpy())
+                    timeouts = encode_timeouts(base, infos) if train.bootstrap_at_done == 'truncated' else {}
                     embeddings = obs_emb.cpu().numpy()
                     noises = result['nnoise'].cpu().numpy()
                     for i, info in enumerate(infos):
@@ -223,8 +235,8 @@ class TrainOnlineDSRLKitchenWorkspace(BaseWorkspace):
                         if dones[i]:
                             success = bool(info['episode_success'][-1])
                             replay.add_episode(prepare_episode(
-                                pending[i], self.noise_policy.gamma, task_id, success,
-                                bool(info.get('TimeLimit.truncated', False))))
+                                pending[i], cfg.single_gamma, task_id, success,
+                                bool(info.get('TimeLimit.truncated', False)), timeouts.get(i)))
                             outcomes[task_id].append(success)
                             self.num_episodes += 1
                             pending[i] = PendingEpisode()
@@ -270,7 +282,7 @@ class TrainOnlineDSRLKitchenWorkspace(BaseWorkspace):
         metrics = {}
         for _ in tqdm.trange(target_updates - self.global_update, desc='Updating DSRL', leave=False,
                              disable=train.debug, mininterval=train.tqdm_interval_sec):
-            batch = noise_batch(replay.sample(train.batch_size))
+            batch = noise_batch(replay.sample(train.batch_size), train.bootstrap_at_done)
             loss, info = policy.compute_critic_loss(batch)
             self.q_optimizer.zero_grad()
             loss.backward()

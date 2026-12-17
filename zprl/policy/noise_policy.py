@@ -1,13 +1,11 @@
-from typing import Dict, Optional, Union
+from typing import Dict
 import logging
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from einops import rearrange, reduce
 from stable_baselines3.common.type_aliases import ReplayBufferSamples
 
 from zprl.policy.base_image_policy import BaseImagePolicy
-from zprl.common.pytorch_util import dict_apply
 from zprl.model.common.module_attr_mixin import ModuleAttrMixin
 from zprl.model.common.shape_util import assert_shape
 from zprl.model.online import SquashedNormal, BatchedSoftQNet
@@ -177,7 +175,8 @@ class NoisePolicy(ModuleAttrMixin):
 
             target_q_next = torch.min(target_q_subset, dim=0).values - alpha * next_log_prob  # (B,1)
             assert_shape(target_q_next, (bs, 1))
-            target_q = batch.rewards.flatten() + (1 - batch.dones.flatten()) * self.gamma * target_q_next.view(-1) # (B,)
+            discounts = self.gamma if batch.discounts is None else batch.discounts.flatten()
+            target_q = batch.rewards.flatten() + (1 - batch.dones.flatten()) * discounts * target_q_next.view(-1)
             target_q = target_q.unsqueeze(0).expand(self.num_qs, -1) # broadcast to (num_qs, B)
             assert_shape(target_q, (self.num_qs, bs))
 

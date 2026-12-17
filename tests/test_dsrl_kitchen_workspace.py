@@ -14,9 +14,9 @@ from omegaconf import OmegaConf
 import torch
 
 from zprl.buffer.dense_episode_replay_buffer import TaskBucketDenseEpisodeReplayBuffer
-from zprl.policy.noise_policy import NoisePolicy, SumPolicy
+from zprl.policy.noise_policy import DSRLActor, NoisePolicy, SumPolicy
 from zprl.workspace.train_online_dsrl_kitchen_workspace import (
-    PendingEpisode, TrainOnlineDSRLKitchenWorkspace, noise_batch, prepare_episode)
+    PendingEpisode, TrainOnlineDSRLKitchenWorkspace, encode_timeouts, noise_batch, prepare_episode)
 
 
 def config(*overrides):
@@ -29,12 +29,14 @@ def config(*overrides):
 
 class KitchenDSRLTest(unittest.TestCase):
     def test_task_budgets_and_chunk_discount(self):
-        for task_ids, count in [('0', 1), ('[2,3]', 2), ('null', 5)]:
+        for task_ids, count, label in [('0', 1, '0'), ('[2,3]', 2, '2-3'), ('null', 5, 'all')]:
             cfg = config(f'online_task.task_ids={task_ids}', 'n_action_steps=3', 'single_gamma=0.5')
+            self.assertEqual(cfg.logging.name.split('_', 1)[1], f'{cfg.name}_{cfg.task_name}_task_{label}')
             self.assertIs(hydra.utils.get_class(cfg._target_), TrainOnlineDSRLKitchenWorkspace)
             self.assertEqual(cfg.training.n_envs, count * cfg.training.n_envs_per_task)
             self.assertEqual(cfg.training.num_steps, count * 100000)
             self.assertEqual(cfg.training.learning_start, cfg.training.training_freq)
+            self.assertEqual(cfg.training.bootstrap_at_done, 'truncated')
             self.assertEqual(cfg.noise_policy.gamma, 0.125)
 
     def test_warmup_and_actor_store_unscaled_noise(self):
@@ -52,6 +54,8 @@ class KitchenDSRLTest(unittest.TestCase):
 
         base = Base()
         policy = NoisePolicy(obs_dim=3, action_dim=4, hidden_dim=8)
+        self.assertIs(type(policy.actor), DSRLActor)
+        self.assertEqual((policy.actor.log_std_min, policy.actor.log_std_max), (-20., 2.))
         combined = SumPolicy(noise_scale=1.5, n_noise_steps=2, base_policy=base, noise_policy=policy)
         obs = torch.zeros(1, 3)
         gaussian = torch.tensor([[-2., 0., 0.75, 2.]])
@@ -63,13 +67,13 @@ class KitchenDSRLTest(unittest.TestCase):
                 torch.testing.assert_close(result['nnoise'], expected)
                 torch.testing.assert_close(base.noise, expected.reshape(1, 2, 2).repeat(1, 2, 1) * 1.5)
 
-    def test_one_noise_per_decision_and_no_bootstrap_across_reset(self):
+    def test_one_noise_per_decision_and_timeout_bootstrap(self):
         replay = TaskBucketDenseEpisodeReplayBuffer(1, 1, 0.125, 'cpu', [2, 3], buffer_size=12)
         pending = PendingEpisode()
         pending.append(np.array([1., 2.]), np.array([0.1, 0.2]), 0., 3)
         pending.append(np.array([3., 4.]), np.array([0.3, 0.4]), 0.5, 2)
         self.assertEqual(len(pending), 5)
-        episode = prepare_episode(pending, 0.125, 2, episode_success=True, truncated=False)
+        episode = prepare_episode(pending, 0.5, 2, episode_success=True, truncated=False)
         np.testing.assert_allclose(episode['steps']['rtg'], [0.0625, 0.5])
         replay.add_episode(episode)
         self.assertEqual(replay.size(), 2)
@@ -79,15 +83,55 @@ class KitchenDSRLTest(unittest.TestCase):
         torch.testing.assert_close(batch.next_observations, torch.tensor([[3., 4.], [0., 0.]]))
         self.assertEqual(batch.rewards[:, 0].tolist(), [0., 0.5])
         self.assertEqual(batch.dones[:, 0].tolist(), [0., 1.])
+        self.assertEqual(batch.discounts[:, 0].tolist(), [0.125, 0.25])
 
         timeout = PendingEpisode()
         timeout.append(np.array([5., 6.]), np.array([-0.1, -0.2]), 0., 1)
-        replay.add_episode(prepare_episode(timeout, 0.125, 3, episode_success=False, truncated=True))
-        batch = noise_batch(replay.sample(8))
+        replay.add_episode(prepare_episode(timeout, 0.5, 3, episode_success=False, truncated=True,
+                                           terminal_emb=np.array([7., 8.])))
+        sampled = replay.sample(8)
+        batch = noise_batch(sampled)
         rows = batch.observations[:, 0] == 5
         self.assertEqual(rows.sum().item(), 4)
-        self.assertTrue(batch.dones[rows].all())
-        self.assertFalse(batch.next_observations[rows].any())
+        self.assertFalse(batch.dones[rows].any())
+        self.assertTrue(noise_batch(sampled, 'never').dones[rows].all())
+        torch.testing.assert_close(batch.next_observations[rows], torch.tensor([[7., 8.]]).expand(4, -1))
+        torch.testing.assert_close(batch.discounts[rows], torch.full((4, 1), 0.5))
+
+    def test_encode_only_timeout_workers_before_reset(self):
+        class Base:
+            device = torch.device('cpu')
+
+            def encode_obs(self, obs):
+                assert not torch.is_grad_enabled()
+                self.shape = obs['state'].shape
+                return obs['state'].flatten(1)
+
+        base = Base()
+        infos = [{}, {'TimeLimit.truncated': True,
+                      'terminal_observation': {'state': np.array([[1.], [2.]])}},
+                 {'TimeLimit.truncated': False},
+                 {'TimeLimit.truncated': True,
+                  'terminal_observation': {'state': np.array([[3.], [4.]])}}]
+        self.assertEqual(encode_timeouts(base, [{}]), {})
+        encoded = encode_timeouts(base, infos)
+        self.assertEqual(base.shape, (2, 2, 1))
+        self.assertEqual(set(encoded), {1, 3})
+        np.testing.assert_array_equal(encoded[1], [1., 2.])
+        np.testing.assert_array_equal(encoded[3], [3., 4.])
+
+    def test_target_uses_executed_duration_on_timeout(self):
+        policy = NoisePolicy(obs_dim=2, action_dim=1, hidden_dim=8, gamma=0.125)
+        replay = TaskBucketDenseEpisodeReplayBuffer(1, 1, policy.gamma, 'cpu', [1], buffer_size=4)
+        pending = PendingEpisode()
+        pending.append(np.array([1., 2.]), np.array([0.2]), 0., 1)
+        replay.add_episode(prepare_episode(pending, 0.5, 1, False, True, np.array([3., 4.])))
+        sampled = replay.sample(1)
+        zeros = torch.zeros(1, 1)
+        with patch.object(policy, '_sample_log_prob', return_value=(zeros, zeros, zeros)), \
+                patch.object(policy.q_targets, 'forward', return_value=torch.full((2, 1, 1), 2.)):
+            self.assertEqual(policy.compute_critic_loss(noise_batch(sampled))[1]['q_target'], 1.)
+            self.assertEqual(policy.compute_critic_loss(noise_batch(sampled, 'never'))[1]['q_target'], 0.)
 
     def test_update_schedule_on_cpu(self):
         cfg = config('training.device=cpu', 'training.debug=true', 'training.batch_size=4',
@@ -102,7 +146,7 @@ class KitchenDSRLTest(unittest.TestCase):
         replay = TaskBucketDenseEpisodeReplayBuffer(1, 1, policy.gamma, 'cpu', [1], buffer_size=8)
         pending = PendingEpisode()
         pending.append(np.array([1., 2.]), np.array([0.2]), 1., 1)
-        replay.add_episode(prepare_episode(pending, policy.gamma, 1, True, False))
+        replay.add_episode(prepare_episode(pending, cfg.single_gamma, 1, True, False))
         with patch.object(policy, 'target_update', wraps=policy.target_update) as update:
             self.assertNotIn('loss/actor_loss', ws._update(replay, 1))
             metrics = ws._update(replay, 3)
@@ -113,15 +157,25 @@ class KitchenDSRLTest(unittest.TestCase):
         self.assertTrue(all(p.grad is None for p in policy.q_targets.parameters()))
         self.assertTrue(all(p.requires_grad for p in policy.qs.parameters()))
 
-    def test_launcher_task_pairs(self):
-        env = dict(os.environ, GPUS='2 3', SEEDS='40')
-        output = subprocess.check_output(['bash', 'run_dsrl_kitchen.sh', '--pairs', '--dry-run'],
+    def test_launcher_single_task_alpha_sweep(self):
+        env = dict(os.environ, GPUS='2 3', SEEDS='40 50 60')
+        output = subprocess.check_output(['bash', 'run_dsrl_kitchen.sh', '--dry-run'],
                                          text=True, env=env)
         jobs = [shlex.split(line) for line in output.splitlines()]
-        self.assertEqual(len(jobs), 10)
-        self.assertEqual(sum('training.device=cuda:2' in job for job in jobs), 5)
         self.assertTrue(all('--config-name=train_online_dsrl_kitchen_workspace' in job for job in jobs))
-        self.assertEqual(len({next(arg for arg in job if arg.startswith('hydra.run.dir=')) for job in jobs}), 10)
+        expected = {(task, seed, alpha, auto) for task in (3, 4) for seed in (40, 50, 60)
+                    for alpha, auto in ((0.1, False), (0.01, False), (0.1, True))}
+        self.assertEqual(len(jobs), len(expected))
+        configs = [config(*job[3:]) for job in jobs]
+        self.assertEqual({(c.online_task.task_ids, c.training.seed, c.noise_policy.init_alpha,
+                           c.noise_policy.auto_alpha) for c in configs}, expected)
+        self.assertEqual(len({next(arg for arg in job if arg.startswith('hydra.run.dir=')) for job in jobs}),
+                         len(expected))
+        for cfg in configs:
+            self.assertEqual((cfg.training.noise_scale, cfg.noise_policy.num_qs), (2.0, 10))
+            self.assertTrue(cfg.logging.name.endswith(f'_task_{cfg.online_task.task_ids}'), cfg.logging.name)
+        for gpu in ('cuda:2', 'cuda:3'):
+            self.assertEqual(sum(c.training.device == gpu for c in configs), len(expected) // 2)
 
     @unittest.skipUnless(os.getenv('KITCHEN_ENV_TESTS') == '1', 'requires Kitchen EGL and base checkpoint')
     def test_real_rounds_and_checkpoint(self):
