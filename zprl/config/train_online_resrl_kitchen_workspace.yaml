@@ -16,6 +16,13 @@ res_policy:
   _target_: zprl.policy.residue_policy.ResiduePolicy
   actor_input: obs_action
   hidden_dim: 512
+  representation:
+    mode: "off"  # A: off, B: td
+    zs_dim: 256 # shared by zs and zsa
+    za_dim: 64
+    n_obs_steps: ${n_obs_steps}
+    lang_dim: ${online_task.language.presets.${online_task.lang_model}.embedding_dim}
+    qpos_dim: ${online_task.shape_meta.obs.robot_qpos.shape.0}
   log_std_min: -10.0
   log_std_max: 2.0
   gamma: ${eval:"${single_gamma}**${n_action_steps}"}
@@ -46,7 +53,9 @@ training:
   n_envs_per_task: 10  # Leave room for the 25 evaluation renderers and dense replay on 24 GiB.
   n_envs: ${eval:"${training.n_envs_per_task} * ${budget_scale}"}
   num_steps: ${eval:"100000 * ${budget_scale}"}
-  training_freq: ${eval:"5000 * ${budget_scale}"}
+  # Global chunks across all training workers, independent of task count.
+  training_freq: 5000
+  eval_freq: 10000
   utd: 4.0
   tqdm_interval_sec: 1.0
 

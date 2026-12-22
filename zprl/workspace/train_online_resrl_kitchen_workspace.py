@@ -23,6 +23,7 @@ from zprl.env.kitchen.kitchen_image_wrapper import (
     KitchenEarlyStopWrapper, KitchenImageWrapper, kitchen_action_space, select_kitchen_tasks)
 from zprl.gym_util.async_vector_env import AsyncVectorEnv
 from zprl.gym_util.multistep_wrapper import MultiStepWrapper
+from zprl.model.vision.multi_image_obs_encoder import MultiImageObsEncoder
 from zprl.policy.residue_policy import SumPolicy
 from zprl.workspace.base_workspace import BaseWorkspace
 
@@ -70,6 +71,18 @@ def prepare_episode(pending, base_policy, encode_batch_size, gamma, task_id, epi
     return dict(steps=steps, task_id=task_id, episode_success=episode_success)
 
 
+def validate_representation_layout(base, representation):
+    """The direct language input must be an intact slice of each frozen BC frame."""
+    encoder = base.obs_encoder
+    if (not isinstance(encoder, MultiImageObsEncoder) or encoder.proprio_proj is not None
+            or encoder.low_dim_keys != ['lang_emb', 'robot_qpos']
+            or encoder.key_shape_map['lang_emb'] != (representation.lang_dim,)
+            or encoder.key_shape_map['robot_qpos'] != (representation.qpos_dim,)
+            or base.n_obs_steps != representation.n_obs_steps
+            or base.obs_feature_dim <= representation.lang_dim + representation.qpos_dim):
+        raise ValueError('Expected BC frames with [vision, lang_emb, robot_qpos] matching the Kitchen configuration')
+
+
 class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
     include_keys = ('global_step', 'global_update', 'num_episodes', 'control_steps')
 
@@ -83,14 +96,34 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
         torch.backends.cudnn.benchmark = False
         self.global_step = self.global_update = self.num_episodes = self.control_steps = 0
 
+    def setup_res_policy(self, base):
+        """Build the trainable checkpoint components around a frozen Kitchen BC."""
+        cfg = self.cfg
+        train = cfg.training
+        representation = cfg.res_policy.get('representation')
+        if representation is not None and representation.mode != 'off':
+            # resolve_task_language_shape populated the BC shapes from the language cache.
+            validate_representation_layout(base, representation)
+        obs_dim = base.obs_feature_dim * base.n_obs_steps
+        self.res_policy = hydra.utils.instantiate(
+            cfg.res_policy, obs_dim=obs_dim, action_dim=base.action_dim * base.n_action_steps).to(train.device)
+        self.policy = SumPolicy(
+            res_scale=self.res_policy.res_scale, base_obs_emb_dim=obs_dim, subtask_dim=0,
+            action_dim=base.action_dim, n_action_steps=base.n_action_steps,
+            base_policy=base, res_policy=self.res_policy)
+        optimizers = self.res_policy.get_optimizer(train.policy_lr, train.q_lr)
+        self.q_optimizer = optimizers['q_optimizer']
+        self.actor_optimizer = optimizers['actor_optimizer']
+        self.alpha_optimizer = optimizers['alpha_optimizer']
+
     def run(self):
         cfg = self.cfg
         train = cfg.training
         task = cfg.online_task
         if min(train.n_envs, train.num_steps, train.training_freq, train.batch_size) < 1 or train.utd < 0:
             raise ValueError('Expected positive collection and batch sizes and nonnegative UTD')
-        if train.training_freq % train.n_envs or train.num_steps % train.n_envs:
-            raise ValueError('training_freq and num_steps must be multiples of n_envs for full-batch collection')
+        if train.num_steps % train.n_envs:
+            raise ValueError('num_steps must be a multiple of n_envs for full-batch collection')
         tasks = select_kitchen_tasks(task.tasks, task.task_ids)
         task_ids = [spec.task_id for spec in tasks.values()]
         if len(task_ids) * train.n_envs_per_task != train.n_envs:
@@ -113,13 +146,7 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
         del payload
 
         base.to(train.device).requires_grad_(False).eval()
-        obs_dim = base.obs_feature_dim * base.n_obs_steps
-        self.res_policy = hydra.utils.instantiate(
-            cfg.res_policy, obs_dim=obs_dim, action_dim=base.action_dim * base.n_action_steps).to(train.device)
-        self.policy = SumPolicy(
-            res_scale=self.res_policy.res_scale, base_obs_emb_dim=obs_dim, subtask_dim=0,
-            action_dim=base.action_dim, n_action_steps=base.n_action_steps,
-            base_policy=base, res_policy=self.res_policy)
+        self.setup_res_policy(base)
 
         # Configure the training environments.
         env_cfg = task.env_runner
@@ -169,10 +196,6 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
                     filter_fn=lambda key, value: True
                 )
             )
-            optimizers = self.res_policy.get_optimizer(train.policy_lr, train.q_lr)
-            self.q_optimizer = optimizers['q_optimizer']
-            self.actor_optimizer = optimizers['actor_optimizer']
-            self.alpha_optimizer = optimizers['alpha_optimizer']
             replay = ResRLDenseEpisodeReplayBuffer(
                 n_obs_steps, n_action_steps, cfg.single_gamma,
                 device=self.policy.device, buffer_size=train.buffer_size, task_ids=task_ids
@@ -194,8 +217,10 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
             task_counts = {task_id: defaultdict(int) for task_id in task_ids}
 
             while self.global_step < train.num_steps:
-                # Collect exactly this round's chunk budget.
-                round_end = min(self.global_step + train.training_freq, train.num_steps)
+                # Stop at the first full vector step reaching either global chunk boundary.
+                next_train = (self.global_step // train.training_freq + 1) * train.training_freq
+                next_eval = (self.global_step // train.eval_freq + 1) * train.eval_freq
+                round_end = min(next_train, next_eval, train.num_steps)
                 outcomes = defaultdict(list)
                 self.policy.eval()
                 while self.global_step < round_end:
@@ -234,13 +259,14 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
 
                 # Update from completed episodes. Carry fractional UTD across rounds.
                 record = {'info/res_ratio': res_ratio}
-                target_updates = int(self.global_step * Decimal(str(train.utd)))
-                if self.num_episodes and self.global_step >= train.learning_start and target_updates > self.global_update:
-                    record.update(self._update(replay, target_updates))
+                final = self.global_step == train.num_steps
+                if self.global_step >= next_train or final:
+                    target_updates = int(self.global_step * Decimal(str(train.utd)))
+                    if self.num_episodes and self.global_step >= train.learning_start and target_updates > self.global_update:
+                        record.update(self._update(replay, target_updates))
 
-                # Evaluate and save at the collection boundary.
-                result = self._evaluate(eval_runner, self.policy, baseline['test/mean_score'])
-                record.update(result)
+                if self.global_step >= next_eval or final:
+                    record.update(self._evaluate(eval_runner, self.policy, baseline['test/mean_score']))
                 for task_id, counts in task_counts.items():
                     results = outcomes[task_id]
                     counts['num_episodes'] += len(results)
@@ -274,7 +300,7 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
             loss, info = policy.compute_critic_loss(batch)
             self.q_optimizer.zero_grad()
             loss.backward()
-            norm = torch.nn.utils.clip_grad_norm_(policy.qs.parameters(), train.max_grad_norm)
+            norm = torch.nn.utils.clip_grad_norm_(policy.critic_parameters(), train.max_grad_norm)
             self.q_optimizer.step()
             self.global_update += 1
             if self.global_update % train.target_freq == 0:

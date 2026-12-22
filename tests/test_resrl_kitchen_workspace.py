@@ -16,6 +16,16 @@ from zprl.workspace.train_online_resrl_kitchen_workspace import PendingEpisode, 
 
 
 class KitchenResRLTest(unittest.TestCase):
+    def test_collection_intervals_do_not_scale_with_task_count(self):
+        OmegaConf.register_new_resolver('eval', eval, replace=True)
+        with hydra.initialize_config_dir(version_base=None, config_dir=str(Path('zprl/config').resolve())):
+            for task_ids, count in [('1', 1), ('[2,3]', 2), ('null', 5)]:
+                cfg = hydra.compose(config_name='train_online_resrl_kitchen_workspace',
+                                    overrides=[f'online_task.task_ids={task_ids}'])
+                train = cfg.training
+                self.assertEqual((train.training_freq, train.learning_start, train.eval_freq), (5000, 5000, 10000))
+                self.assertEqual(train.num_steps * train.utd, 400000 * count)
+
     def test_cached_decisions_and_dense_bc_windows(self):
         class Encoder:
             device = torch.device('cpu')
@@ -73,13 +83,19 @@ class KitchenResRLTest(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv('KITCHEN_ENV_TESTS') == '1', 'requires Kitchen EGL and base checkpoint')
     def test_real_rounds_and_checkpoint(self):
+        for mode in ('off', 'td'):
+            with self.subTest(mode=mode):
+                self._real_rounds_and_checkpoint(mode)
+
+    def _real_rounds_and_checkpoint(self, mode):
         OmegaConf.register_new_resolver('eval', eval, replace=True)
         with hydra.initialize_config_dir(version_base=None, config_dir=str(Path('zprl/config').resolve())):
             cfg = hydra.compose(config_name='train_online_resrl_kitchen_workspace', overrides=[
+                f'res_policy.representation.mode={mode}',
                 'online_task.task_ids=[2,3]', 'training.n_envs_per_task=1', 'online_task.env_runner.n_envs=1',
                 'online_task.env_runner.n_test=1', 'online_task.env_runner.max_steps=6',
                 'online_task.env_runner.success_required_steps=7', 'training.num_steps=8',
-                'training.training_freq=6', 'training.utd=0.5', 'training.batch_size=4',
+                'training.training_freq=6', 'training.eval_freq=8', 'training.utd=0.5', 'training.batch_size=4',
                 'training.buffer_size=32', 'training.debug=True', 'logging.mode=disabled'])
         with tempfile.TemporaryDirectory() as directory:
             ws = hydra.utils.get_class(cfg._target_)(cfg, output_dir=directory)
@@ -94,6 +110,13 @@ class KitchenResRLTest(unittest.TestCase):
                                       ('num_episodes', [1, 2]), ('num_successes', [0, 0])]:
                     self.assertEqual([r[f'info/task-{task_id}_{key}'] for r in records[1:]], expected)
             self.assertFalse(any(p.requires_grad for p in ws.policy.base_policy.parameters()))
+            self.assertTrue(all(p.grad is None for p in ws.policy.base_policy.parameters()))
+            self.assertEqual(ws.res_policy.encoder is not None, mode == 'td')
+            self.assertEqual([r['info/chunk_step'] for r in records if 'test/mean_score' in r], [0, 8])
+            self.assertFalse((Path(directory) / 'eval_step_6.json').exists())
+            for step in (0, 8):
+                evaluation = json.loads((Path(directory) / f'eval_step_{step}.json').read_text())
+                self.assertEqual([row['task_id'] for row in evaluation['episodes']], [2, 3])
             ws.save_checkpoint(tag='step_8', use_thread=False)
             with ws.get_checkpoint_path('step_8').open('rb') as file:
                 payload = torch.load(file, map_location='cpu', pickle_module=dill)
@@ -101,8 +124,18 @@ class KitchenResRLTest(unittest.TestCase):
             self.assertEqual(set(states), {'res_policy', 'q_optimizer', 'actor_optimizer', 'alpha_optimizer'})
             for key, count in [('q_optimizer', 4), ('actor_optimizer', 2), ('alpha_optimizer', 2)]:
                 self.assertEqual(next(iter(states[key]['state'].values()))['step'].item(), count)
-            policy = hydra.utils.instantiate(payload['cfg'].res_policy, obs_dim=ws.res_policy.obs_dim,
-                                             action_dim=ws.res_policy.action_dim)
-            policy.load_state_dict(states['res_policy'])
-            for key, value in ws.res_policy.state_dict().items():
-                torch.testing.assert_close(value.cpu(), policy.state_dict()[key])
+            restored = type(ws)(payload['cfg'], output_dir=directory)
+            policy = ws.res_policy
+            restored.setup_res_policy(ws.policy.base_policy)
+            restored.load_payload(payload)
+            self.assertEqual((restored.global_step, restored.global_update), (8, 4))
+            for key in states:
+                torch.testing.assert_close(getattr(restored, key).state_dict(), getattr(ws, key).state_dict())
+            if mode == 'td':
+                for param in restored.res_policy.encoder.parameters():
+                    self.assertEqual(restored.q_optimizer.state[param]['step'].item(), 4)
+            inputs = torch.randn(2, policy.obs_dim + policy.action_dim, device=policy.device)
+            with torch.no_grad():
+                restored.res_policy.eval()
+                torch.testing.assert_close(restored.res_policy.predict_res_naction(inputs, argmax=True),
+                                           policy.predict_res_naction(inputs, argmax=True), rtol=0, atol=0)

@@ -4,6 +4,8 @@ if __name__ == "__main__":
 
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
+from contextlib import contextmanager
+from copy import deepcopy
 from typing import Dict, Optional, Union
 import logging
 import torch
@@ -17,8 +19,22 @@ from zprl.common.pytorch_util import dict_apply
 from zprl.model.common.module_attr_mixin import ModuleAttrMixin
 from zprl.model.common.shape_util import assert_shape
 from zprl.model.online import Actor, BatchedSoftQNet
+from zprl.model.resrl_representation import ResRLRepresentation
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _frozen_parameters(*modules):
+    trainable = [p for module in modules for p in module.parameters() if p.requires_grad]
+    try:
+        for param in trainable:
+            param.requires_grad_(False)
+        yield
+    finally:
+        for param in trainable:
+            param.requires_grad_(True)
+
 
 class ResiduePolicy(ModuleAttrMixin):
     def __init__(self,
@@ -46,7 +62,8 @@ class ResiduePolicy(ModuleAttrMixin):
             include_base_candidate: bool = False,
             select_rollout: bool = False,
             select_backup: bool = False,
-            num_base_candidates: int = 1,):
+            num_base_candidates: int = 1,
+            representation=None,):
         super().__init__()
 
         for name, value in [('num_base_candidates', num_base_candidates),
@@ -70,11 +87,30 @@ class ResiduePolicy(ModuleAttrMixin):
             if not target_clip[0] <= target_clip[1]:
                 raise ValueError('target_clip lb must not exceed the ub')
 
-        # create models
+        # Keep obs_dim and action_dim in the BC/replay coordinate system.
+        representation = dict(representation or {})
+        self.representation_mode = representation.pop('mode', 'off')
+        self.encoder = self.encoder_target = None
+        actor_obs_dim = critic_obs_dim = obs_dim
+        critic_action_dim = action_dim * (2 if critic_action_input == 'base_res' else 1)
+        if self.representation_mode == 'td':
+            if (actor_input != 'obs_action' or critic_action_input != 'exec'
+                    or num_base_candidates != 1 or num_res_candidates != 1
+                    or select_rollout or select_backup or include_base_candidate):
+                raise ValueError("TD representation requires obs_action, exec and a single base without selection")
+            self.encoder = ResRLRepresentation(obs_dim, action_dim, hidden_dim, **representation)
+            self.encoder_target = deepcopy(self.encoder).requires_grad_(False)
+            # BatchedSoftQNet concatenates its two inputs, here [zsa, lang].
+            critic_obs_dim = representation['zs_dim']
+            critic_action_dim = representation['lang_dim']
+            actor_obs_dim = critic_obs_dim + critic_action_dim
+        elif self.representation_mode != 'off':
+            raise ValueError(f'Invalid representation mode: {self.representation_mode}')
+
         if actor_input == 'obs':
-            obs_agg_dim = obs_dim
+            obs_agg_dim = actor_obs_dim
         elif actor_input == 'obs_action':
-            obs_agg_dim = obs_dim + action_dim
+            obs_agg_dim = actor_obs_dim + action_dim
         else:
             raise ValueError(f"Invalid actor_input: {actor_input}")
 
@@ -86,9 +122,8 @@ class ResiduePolicy(ModuleAttrMixin):
             log_std_max=log_std_max
         )
 
-        critic_action_dim = action_dim * (2 if critic_action_input == 'base_res' else 1)
-        qs = BatchedSoftQNet(obs_dim=obs_dim, action_dim=critic_action_dim, num_qs=num_qs, hidden_dim=hidden_dim)
-        q_targets = BatchedSoftQNet(obs_dim=obs_dim, action_dim=critic_action_dim, num_qs=num_qs, hidden_dim=hidden_dim)
+        qs = BatchedSoftQNet(obs_dim=critic_obs_dim, action_dim=critic_action_dim, num_qs=num_qs, hidden_dim=hidden_dim)
+        q_targets = BatchedSoftQNet(obs_dim=critic_obs_dim, action_dim=critic_action_dim, num_qs=num_qs, hidden_dim=hidden_dim)
         q_targets.load_state_dict(qs.state_dict())
         q_targets.requires_grad_(False)
 
@@ -133,9 +168,15 @@ class ResiduePolicy(ModuleAttrMixin):
         )
 
     # training
+    def critic_parameters(self):
+        """Parameters updated and clipped together by the TD step."""
+        yield from self.qs.parameters()
+        if self.representation_mode == 'td':
+            yield from self.encoder.parameters()
+
     def get_optimizer(self, policy_lr, q_lr):
         actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=policy_lr)
-        q_optimizer = torch.optim.Adam(self.qs.parameters(), lr=q_lr)
+        q_optimizer = torch.optim.Adam(self.critic_parameters(), lr=q_lr)
         alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=q_lr)
         return {
             'actor_optimizer': actor_optimizer,
@@ -148,7 +189,7 @@ class ResiduePolicy(ModuleAttrMixin):
         shared computation between loss functions
         
         Args:
-            actor_input (torch.Tensor): The input to the actor network, obs_emb or [obs_emb, base_naction].
+            actor_input (torch.Tensor): Features assembled by _actor_input.
         
         Returns:
             res_naction (torch.Tensor): Predicted residual action.
@@ -162,12 +203,29 @@ class ResiduePolicy(ModuleAttrMixin):
 
         return res['sample'], res['log_prob'], res['log_std']
 
-    def _critic_values(self, critic, obs, base_naction, res_naction):
+    def _encode_state(self, obs, *, target=False):
+        encoder = self.encoder_target if target else self.encoder
+        return (obs, None) if encoder is None else encoder.encode_state(obs)
+
+    def _actor_input(self, state, base_naction):
+        zs, lang = state
+        if self.actor_input == 'obs':
+            return zs
+        if lang is None:
+            return torch.cat([zs, base_naction], dim=-1)
+        return torch.cat([zs, lang, base_naction], dim=-1)
+
+    def _critic_values(self, state, base_naction, res_naction, *, target=False):
+        critic = self.q_targets if target else self.qs
+        encoder = self.encoder_target if target else self.encoder
+        zs, lang = state
         if self.critic_action_input == 'base_res':
             action = torch.cat([base_naction, res_naction], dim=-1)
         else:
             action = base_naction + self.res_scale * res_naction
-        return critic(obs, action)
+        if encoder is not None:
+            return critic(encoder.encode_state_action(zs, action), lang)
+        return critic(zs, action)
 
     @torch.no_grad()
     def _select_res_naction(self, obs, base_naction):
@@ -259,12 +317,11 @@ class ResiduePolicy(ModuleAttrMixin):
                 _, target_q_next = self._select_res_naction(batch.next_observations, base_next_naction)
             else:
                 base_next_naction = base_next_naction[:, :self.action_dim]
-                actor_input = batch.next_observations
-                if self.actor_input == 'obs_action':
-                    actor_input = torch.cat([batch.next_observations, base_next_naction], dim=-1)
+                next_state = self._encode_state(batch.next_observations, target=True)
+                actor_input = self._actor_input(next_state, base_next_naction)
                 res_next_naction, next_log_prob, _ = self._sample_naction_log_prob(actor_input)
                 target_q_all = self._critic_values(
-                    self.q_targets, batch.next_observations, base_next_naction, res_next_naction)
+                    next_state, base_next_naction, res_next_naction, target=True)
                 subset_indices = torch.randperm(self.num_qs, device=target_q_all.device)[:self.num_subset]
                 target_q_subset = target_q_all[subset_indices]
 
@@ -283,7 +340,7 @@ class ResiduePolicy(ModuleAttrMixin):
 
         # compute current Q values
         all_q_preds = self._critic_values(
-            self.qs, batch.observations, base_naction, res_naction).squeeze(-1)  # (num_qs, B)
+            self._encode_state(batch.observations), base_naction, res_naction).squeeze(-1)  # (num_qs, B)
 
         # compute critic loss
         critic_loss = F.mse_loss(
@@ -312,13 +369,15 @@ class ResiduePolicy(ModuleAttrMixin):
         else:
             alpha = self.init_alpha
 
-        actor_input = batch.observations
-        if self.actor_input == 'obs_action':
-            actor_input = torch.cat([batch.observations, base_naction], dim=-1)
-        res_naction, log_prob, log_std = self._sample_naction_log_prob(actor_input)
-
-        all_q_preds = self._critic_values(
-            self.qs, batch.observations, base_naction, res_naction)  # (num_qs, B, 1)
+        # Legacy workspaces manage their own Q freezing. With a representation,
+        # freeze weights only, keeping dQ/da through F and Ea.
+        fixed = (self.encoder, self.qs) if self.encoder is not None else ()
+        with _frozen_parameters(*fixed):
+            with torch.no_grad():
+                state = self._encode_state(batch.observations)
+            actor_input = self._actor_input(state, base_naction)
+            res_naction, log_prob, log_std = self._sample_naction_log_prob(actor_input)
+            all_q_preds = self._critic_values(state, base_naction, res_naction)
         predicted_q = torch.mean(all_q_preds, dim=0)  # (B, 1)
         assert_shape(predicted_q, (bs, 1))
 
@@ -335,24 +394,25 @@ class ResiduePolicy(ModuleAttrMixin):
         return actor_loss, info
 
     def compute_alpha_loss(self, batch):
-        bs = batch.rewards.shape[0]
         _, base_naction, _ = \
             self._split_replay_actions(batch.actions)
 
-        actor_input = batch.observations
-        if self.actor_input == 'obs_action':
-            actor_input = torch.cat([batch.observations, base_naction], dim=-1)
-
         with torch.no_grad():
+            actor_input = self._actor_input(self._encode_state(batch.observations), base_naction)
             _, log_prob, _ = self._sample_naction_log_prob(actor_input)
 
         alpha_loss = (-self.log_alpha * (log_prob + self.target_entropy).detach()).mean()
 
         return alpha_loss
 
-    def target_update(self,):
-        for param, target_param in zip(self.qs.parameters(), self.q_targets.parameters()):
-            target_param.data.copy_(self.tau * param.data + (1.0 - self.tau) * target_param.data)
+    @torch.no_grad()
+    def target_update(self):
+        pairs = [(self.qs, self.q_targets)]
+        if self.encoder is not None:
+            pairs.append((self.encoder, self.encoder_target))
+        for online, target in pairs:
+            for param, target_param in zip(online.parameters(), target.parameters()):
+                target_param.copy_(self.tau * param + (1.0 - self.tau) * target_param)
 
     def predict_res_naction(
             self, actor_input: torch.Tensor, argmax: bool = False) -> torch.Tensor:
@@ -368,9 +428,11 @@ class ResiduePolicy(ModuleAttrMixin):
         Returns
             res_naction (torch.Tensor): The predicted residual action.
         """
-        if self.select_rollout:
+        if self.select_rollout or self.encoder is not None:
             obs, base_naction = torch.split(actor_input, [self.obs_dim, self.action_dim], dim=-1)
-            return self._select_res_naction(obs, base_naction)[0]
+            if self.select_rollout:
+                return self._select_res_naction(obs, base_naction)[0]
+            actor_input = self._actor_input(self._encode_state(obs), base_naction)
         if argmax:
             return self.actor.get_eval_action(actor_input)
         else:

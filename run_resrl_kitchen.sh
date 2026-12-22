@@ -8,35 +8,51 @@ GPUS=(0 1 2 3)
 SEEDS=(40 50 60)
 RES_SCALES=(0.075)
 CRITIC_ACTION_INPUTS=(exec)
-# 0 knob1, 1 light, 2 sdoor, 3 ldoor, 4 micro. Use TASK_IDS=null for all five.
+# Default to joint B. Explicit single tasks and --pairs keep the original baseline.
+# 0 knob1, 1 light, 2 sdoor, 3 ldoor, 4 micro.
 if [[ "${1:-}" == --pairs ]]; then
     shift
     SESSION="${SESSION:-resrl-kitchen-fixed-pairs}"
     TASK_IDS='[3,4] [0,3] [0,1] [0,2] [0,4] [1,2] [1,3] [1,4] [2,3] [2,4]'
 else
-    SESSION="${SESSION:-resrl-kitchen-fixed}"
-    TASK_IDS="${TASK_IDS:-2 3 [2,3]}"
+    TASK_IDS="${TASK_IDS:-null}"
 fi
+variant=fixed
+if [[ "${TASK_IDS}" == null || "${TASK_IDS}" == '[0,1,2,3,4]' ]]; then
+    variant=td
+    TASK_IDS=null
+fi
+SESSION="${SESSION:-resrl-kitchen-${variant}}"
 read -r -a tasks <<< "${TASK_IDS}"
 
 run_job() {
     local gpu="$1" run_root="$2" task_ids="$3" seed="$4" res_scale="$5" critic_action_input="$6"
     local setting="scale_${res_scale}_${critic_action_input}"
     local task_tag="task_${task_ids}"
-    if [[ "${task_ids}" =~ ^\[([0-4]),([0-4])\]$ ]]; then
-        task_tag="task_${BASH_REMATCH[1]}_${BASH_REMATCH[2]}"
-    elif [[ "${task_ids}" == "null" ]]; then
+    local -a overrides=()
+    if [[ "${task_ids}" =~ ^\[([0-4,]+)\]$ ]]; then
+        task_tag="task_${BASH_REMATCH[1]//,/_}"
+    elif [[ "${task_ids}" == null ]]; then
         task_tag=task_all
+    fi
+    if [[ "${variant}" == td ]]; then
+        overrides+=(res_policy.representation.mode=td)
+    fi
+    # Cap training at 5 workers per task and 1M total replay slots for larger groups.
+    # Evaluation keeps its own 25 workers.
+    if [[ "${task_ids}" == null || "${task_ids}" == *,*,* ]]; then
+        overrides+=(training.n_envs_per_task=5 training.buffer_size=1000000)
     fi
     local job_dir="${run_root}/${setting}/${task_tag}/seed_${seed}"
     local cmd=(
         python train.py --config-name=train_online_resrl_kitchen_workspace
         "online_task.task_ids=${task_ids}"
+        "${overrides[@]}"
         "training.res_scale=${res_scale}"
         "res_policy.critic_action_input=${critic_action_input}"
         "training.device=cuda:${gpu}"
         "training.seed=${seed}"
-        "exp_name=resrl-e200-fixed-${setting}-${task_tag}"
+        "exp_name=resrl-e200-${variant}-${setting}-${task_tag}"
         "hydra.run.dir=${job_dir}"
     )
     if [[ "$dry_run" == true ]]; then
@@ -108,7 +124,8 @@ case "${1:-}" in
     *) echo "Usage: $0 [--pairs] [--dry-run]" >&2; exit 2 ;;
 esac
 
-RUN_ROOT="${RUN_ROOT:-${ROOT_DIR}/data/outputs_remote/resrl_kitchen_fixed_$(date +%Y%m%d_%H%M%S)}"
+RUN_ROOT="${RUN_ROOT:-${ROOT_DIR}/data/outputs_remote/resrl_kitchen_${variant}_$(date +%Y%m%d_%H%M%S)}"
+job_count=$(( ${#tasks[@]} * ${#SEEDS[@]} * ${#RES_SCALES[@]} * ${#CRITIC_ACTION_INPUTS[@]} ))
 if [[ "$dry_run" == false ]]; then
     if ! command -v tmux >/dev/null 2>&1; then
         echo "tmux is required."
@@ -122,6 +139,7 @@ if [[ "$dry_run" == false ]]; then
 fi
 
 for worker_id in "${!GPUS[@]}"; do
+    (( worker_id < job_count )) || break
     gpu="${GPUS[$worker_id]}"
     if [[ "$dry_run" == true ]]; then
         run_worker "${gpu}" "${worker_id}" "${RUN_ROOT}" || exit 1
@@ -137,7 +155,6 @@ for worker_id in "${!GPUS[@]}"; do
 done
 
 if [[ "$dry_run" == false ]]; then
-    job_count=$(( ${#tasks[@]} * ${#SEEDS[@]} * ${#RES_SCALES[@]} * ${#CRITIC_ACTION_INPUTS[@]} ))
     printf 'Started %s jobs in tmux session %s.\n' "${job_count}" "${SESSION}"
     printf 'Run root: %s\n' "${RUN_ROOT}"
     printf 'Attach: tmux attach -t %s\n' "${SESSION}"
