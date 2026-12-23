@@ -8,21 +8,32 @@ GPUS=(0 1 2 3)
 SEEDS=(40 50 60)
 RES_SCALES=(0.075)
 CRITIC_ACTION_INPUTS=(exec)
-# Default to joint B. Explicit single tasks and --pairs keep the original baseline.
+# Default to joint C. Set REPRESENTATION_MODE=td for B or off for A.
+# C follows ScaleMRL by default. ENCODER_FREQ=250 groups prediction updates by Q step.
 # 0 knob1, 1 light, 2 sdoor, 3 ldoor, 4 micro.
+session_suffix=
 if [[ "${1:-}" == --pairs ]]; then
     shift
-    SESSION="${SESSION:-resrl-kitchen-fixed-pairs}"
+    session_suffix=-pairs
     TASK_IDS='[3,4] [0,3] [0,1] [0,2] [0,4] [1,2] [1,3] [1,4] [2,3] [2,4]'
 else
     TASK_IDS="${TASK_IDS:-null}"
 fi
-variant=fixed
 if [[ "${TASK_IDS}" == null || "${TASK_IDS}" == '[0,1,2,3,4]' ]]; then
-    variant=td
     TASK_IDS=null
+    REPRESENTATION_MODE="${REPRESENTATION_MODE:-predict}"
+else
+    REPRESENTATION_MODE="${REPRESENTATION_MODE:-off}"
 fi
-SESSION="${SESSION:-resrl-kitchen-${variant}}"
+case "${REPRESENTATION_MODE}" in
+    off) variant=fixed ;;
+    td|predict) variant="${REPRESENTATION_MODE}" ;;
+    *) echo "Expected REPRESENTATION_MODE=off, td or predict" >&2; exit 2 ;;
+esac
+if [[ "${REPRESENTATION_MODE}" == predict && -n "${ENCODER_FREQ:-}" ]]; then
+    variant+="-enc${ENCODER_FREQ}"
+fi
+SESSION="${SESSION:-resrl-kitchen-${variant}${session_suffix}}"
 read -r -a tasks <<< "${TASK_IDS}"
 
 run_job() {
@@ -35,24 +46,25 @@ run_job() {
     elif [[ "${task_ids}" == null ]]; then
         task_tag=task_all
     fi
-    if [[ "${variant}" == td ]]; then
-        overrides+=(res_policy.representation.mode=td)
-    fi
     # Cap training at 5 workers per task and 1M total replay slots for larger groups.
     # Evaluation keeps its own 25 workers.
     if [[ "${task_ids}" == null || "${task_ids}" == *,*,* ]]; then
         overrides+=(training.n_envs_per_task=5 training.buffer_size=1000000)
     fi
+    if [[ "${REPRESENTATION_MODE}" == predict && -n "${ENCODER_FREQ:-}" ]]; then
+        overrides+=("training.encoder_freq=${ENCODER_FREQ}")
+    fi
     local job_dir="${run_root}/${setting}/${task_tag}/seed_${seed}"
     local cmd=(
         python train.py --config-name=train_online_resrl_kitchen_workspace
         "online_task.task_ids=${task_ids}"
+        "res_policy.representation.mode=${REPRESENTATION_MODE}"
         "${overrides[@]}"
         "training.res_scale=${res_scale}"
         "res_policy.critic_action_input=${critic_action_input}"
         "training.device=cuda:${gpu}"
         "training.seed=${seed}"
-        "exp_name=resrl-e200-${variant}-${setting}-${task_tag}"
+        "exp_name=resrl-e200-${variant}-${setting}-${task_tag}-utd1"
         "hydra.run.dir=${job_dir}"
     )
     if [[ "$dry_run" == true ]]; then
@@ -145,8 +157,8 @@ for worker_id in "${!GPUS[@]}"; do
         run_worker "${gpu}" "${worker_id}" "${RUN_ROOT}" || exit 1
         continue
     fi
-    printf -v worker_cmd 'TASK_IDS=%q bash %q --worker %q %q %q; exec zsh' \
-        "${TASK_IDS}" "${SCRIPT_PATH}" "${gpu}" "${worker_id}" "${RUN_ROOT}"
+    printf -v worker_cmd 'TASK_IDS=%q REPRESENTATION_MODE=%q ENCODER_FREQ=%q bash %q --worker %q %q %q; exec zsh' \
+        "${TASK_IDS}" "${REPRESENTATION_MODE}" "${ENCODER_FREQ:-}" "${SCRIPT_PATH}" "${gpu}" "${worker_id}" "${RUN_ROOT}"
     if (( worker_id == 0 )); then
         tmux new-session -d -s "${SESSION}" -n "gpu${gpu}" "${worker_cmd}" || exit 1
     else

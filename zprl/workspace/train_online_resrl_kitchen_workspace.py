@@ -83,6 +83,31 @@ def validate_representation_layout(base, representation):
         raise ValueError('Expected BC frames with [vision, lang_emb, robot_qpos] matching the Kitchen configuration')
 
 
+@torch.no_grad()
+def prediction_metrics(metadata, horizon, dyn, reward, logits):
+    """Report the final prediction batch. Omit means for groups with no samples."""
+    task_ids = metadata['task_id']
+    success = metadata['success']
+    full = metadata['valid_steps'] == horizon
+    scores = logits.sigmoid()
+    metrics = {}
+    for task_id in task_ids.unique().tolist():
+        rows = task_ids == task_id
+        metrics[f'encoder/task-{task_id}_count'] = rows.sum()
+        metrics[f'encoder/task-{task_id}_positive_count'] = (rows & success).sum()
+    for group, mask in (('full', full), ('padded', ~full)):
+        prefix = f'encoder/{group}'
+        metrics[f'{prefix}_count'] = mask.sum()
+        if mask.any():
+            metrics[f'{prefix}_dyn_mse'] = dyn[mask].mean()
+            metrics[f'{prefix}_reward_bce'] = reward[mask].mean()
+        for label, rows in (('success', mask & success), ('failure', mask & ~success)):
+            metrics[f'{prefix}_{label}_count'] = rows.sum()
+            if rows.any():
+                metrics[f'{prefix}_{label}_score'] = scores[rows].mean()
+    return metrics
+
+
 class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
     include_keys = ('global_step', 'global_update', 'num_episodes', 'control_steps')
 
@@ -115,6 +140,7 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
         self.q_optimizer = optimizers['q_optimizer']
         self.actor_optimizer = optimizers['actor_optimizer']
         self.alpha_optimizer = optimizers['alpha_optimizer']
+        self.encoder_optimizer = optimizers.get('encoder_optimizer')
 
     def run(self):
         cfg = self.cfg
@@ -289,23 +315,59 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
                 wandb_run.log(record, step=self.global_step * n_action_steps)
                 # self.save_checkpoint(tag=f'step_{self.global_step}', use_thread=False)
 
+    def _update_encoder(self, batch, metadata, *, log):
+        policy = self.res_policy
+        self.encoder_optimizer.zero_grad()
+        dyn, reward, logits = policy.compute_encoder_losses(batch, metadata['success'])
+        dyn_loss, reward_loss = dyn.mean(), reward.mean()
+        loss = dyn_loss + reward_loss
+        metrics = {}
+        if log:
+            shared = tuple(policy.encoder.parameters())
+            for name, component in (('dyn', dyn_loss), ('reward', reward_loss)):
+                # Measure each loss on the same graph before clipping, excluding both heads.
+                grads = torch.autograd.grad(component, shared, retain_graph=True)
+                metrics[f'loss/encoder_{name}_grad_norm'] = sum(g.square().sum() for g in grads).sqrt()
+                metrics[f'loss/encoder_{name}_loss'] = component.detach()
+            metrics['loss/encoder_loss'] = loss.detach()
+            metrics.update(prediction_metrics(metadata, self.cfg.n_action_steps, dyn, reward, logits))
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(policy.prediction_parameters(), self.cfg.training.max_grad_norm)
+        self.encoder_optimizer.step()
+        return metrics
+
     def _update(self, replay, target_updates):
         train = self.cfg.training
         policy = self.res_policy
         policy.train()
+        batch_size, policy_freq = train.batch_size, train.policy_freq
+        predict = policy.representation_mode == 'predict'
+        encoder_freq = train.encoder_freq if predict else 0
+        if predict and (type(encoder_freq) is not int or encoder_freq < 1):
+            raise ValueError('encoder_freq must be a positive integer')
+        encoder_updates = 0
         metrics = {}
         for _ in tqdm.trange(target_updates - self.global_update, desc='Updating ResRL', leave=False,
                              disable=train.debug, mininterval=train.tqdm_interval_sec):
-            batch = replay.sample(train.batch_size)
+            # global_update counts completed Q steps across collection rounds and checkpoints.
+            batch = None
+            if predict and self.global_update % encoder_freq == 0:
+                last_block = self.global_update + encoder_freq >= target_updates
+                for i in range(encoder_freq):
+                    batch, metadata = replay.sample_with_metadata(batch_size)
+                    log = last_block and i + 1 == encoder_freq
+                    metrics.update(self._update_encoder(batch, metadata, log=log))
+                encoder_updates += encoder_freq
+            # ScaleMRL shares one draw. With grouped prediction steps, draw RL batches separately.
+            if batch is None or encoder_freq != 1:
+                batch = replay.sample(batch_size)
             loss, info = policy.compute_critic_loss(batch)
             self.q_optimizer.zero_grad()
             loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(policy.critic_parameters(), train.max_grad_norm)
             self.q_optimizer.step()
             self.global_update += 1
-            if self.global_update % train.target_freq == 0:
-                policy.target_update()
-            if self.global_update % train.policy_freq == 0:
+            if self.global_update % policy_freq == 0:
                 policy.qs.requires_grad_(False)
                 actor_loss, actor_info = policy.compute_actor_loss(batch)
                 self.actor_optimizer.zero_grad()
@@ -321,10 +383,15 @@ class TrainOnlineResRLKitchenWorkspace(BaseWorkspace):
                     alpha_loss.backward()
                     self.alpha_optimizer.step()
                     metrics['loss/alpha_loss'] = alpha_loss.detach()
+            if self.global_update % train.target_freq == 0:
+                policy.target_update()
         metrics.update({f'info/{key}': value for key, value in info.items()})
         metrics.update({'loss/critic_loss': loss.detach() / policy.num_qs, 'loss/q_grad_norm': norm,
                         'loss/alpha': policy.log_alpha.detach().exp()})
-        return {key: value.item() for key, value in metrics.items()}
+        record = {key: value.item() for key, value in metrics.items()}
+        if predict:
+            record['info/encoder_updates_this_round'] = encoder_updates
+        return record
 
     def _evaluate(self, runner, policy, baseline_score=None):
         # Use repeatable policy noise without advancing the collection RNG.

@@ -37,6 +37,8 @@ class DenseBatch(TypedDict):
     terminated: torch.Tensor    # [B], bool at window end
     truncated: torch.Tensor     # [B], bool at window end
     rtg: torch.Tensor           # [B], return from window start
+    success: NotRequired[torch.Tensor]  # [B], any raw reward of 1 in the real window
+    task_id: NotRequired[torch.Tensor]  # [B], global task IDs from the sampled buckets
 
 
 class EpisodeIndex(NamedTuple):
@@ -137,9 +139,12 @@ class DenseEpisodeReplayBuffer:
         self.task_episodes.setdefault(entry.task_id, deque()).append(entry)
         self.task_num_steps[entry.task_id] = self.task_num_steps.get(entry.task_id, 0) + length
 
-    def sample(self, batch_size: int) -> DenseBatch:
+    def sample(self, batch_size: int, *, with_success=False) -> DenseBatch:
         """Sample real control-step starts uniformly with replacement, within episode boundaries."""
-        return self._get_samples(self._sample_indices(batch_size))
+        indices = self._sample_indices(batch_size)
+        if with_success:
+            return self._get_samples(indices, with_success=True)
+        return self._get_samples(indices)
 
     def _sample_indices(self, batch_size: int) -> torch.Tensor:
         """Override for task-weighted sampling; return absolute int64 starts on self.device.
@@ -150,7 +155,7 @@ class DenseEpisodeReplayBuffer:
         u = torch.randint(self.num_steps, (batch_size,), device=self.device) + self.step_pos - self.num_steps
         return self.step_slots[u % self.buffer_size]
 
-    def _get_samples(self, t: torch.Tensor) -> DenseBatch:
+    def _get_samples(self, t: torch.Tensor, *, with_success=False) -> DenseBatch:
         """Build windows from absolute starts; override for other return horizons.
 
         data['start'] and data['end'] delimit the containing episode's real steps
@@ -165,8 +170,10 @@ class DenseEpisodeReplayBuffer:
         idx = torch.maximum(t[:, None], torch.minimum(t[:, None] + offsets, end - 1))
         last = idx[:, -1]
         valid = last - t + 1
-        discount = self.gamma ** offsets * (offsets < valid[:, None])
-        rewards = (d['rewards'][idx % self.buffer_size] * discount).sum(1)
+        mask = offsets < valid[:, None]
+        discount = self.gamma ** offsets * mask
+        raw_rewards = d['rewards'][idx % self.buffer_size]
+        rewards = (raw_rewards * discount).sum(1)
 
         # Frame histories, left-padded with the episode's first frame; slot `end` holds e_L.
         lags = torch.arange(self.n_obs_steps - 1, -1, -1, device=self.device)
@@ -176,7 +183,7 @@ class DenseEpisodeReplayBuffer:
         terminated = d['terminated'][last_slots]
         truncated = d['truncated'][last_slots]
 
-        return dict(
+        batch = dict(
             obs_emb=d['obs_emb'][obs_idx].flatten(1),
             next_obs_emb=d['obs_emb'][next_obs_idx].flatten(1),
             actions=d['actions'][idx % self.buffer_size], valid_steps=valid, rewards=rewards,
@@ -184,6 +191,9 @@ class DenseEpisodeReplayBuffer:
             dones=terminated.bool(),
             terminated=terminated, truncated=truncated,
             rtg=d['rtg'][slots])
+        if with_success:
+            batch['success'] = ((raw_rewards == 1) & mask).any(dim=1)
+        return batch
 
 
 class TaskBucketDenseEpisodeReplayBuffer:
@@ -208,16 +218,23 @@ class TaskBucketDenseEpisodeReplayBuffer:
     def add_episode(self, episode: DenseEpisode) -> None:
         self.buckets[episode['task_id']].add_episode(episode)
 
-    def sample(self, batch_size: int) -> DenseBatch:
+    def sample(self, batch_size: int, *, with_metadata=False) -> DenseBatch:
         """Split the batch evenly among nonempty buckets; draw uniform starts within each."""
-        buckets = [bucket for bucket in self.buckets.values() if bucket.size()]
+        buckets = [(task_id, bucket) for task_id, bucket in self.buckets.items() if bucket.size()]
         if not buckets or batch_size < 1:
             raise ValueError('Sampling requires a completed episode and a positive batch size')
         per_task, extra = divmod(batch_size, len(buckets))
         counts = [per_task] * len(buckets)
         for i in random.sample(range(len(buckets)), extra):
             counts[i] += 1
-        batches = [bucket.sample(count) for bucket, count in zip(buckets, counts) if count]
+        batches = []
+        for (task_id, bucket), count in zip(buckets, counts):
+            if not count:
+                continue
+            batch = bucket.sample(count, with_success=with_metadata)
+            if with_metadata:
+                batch['task_id'] = torch.full_like(batch['valid_steps'], task_id)
+            batches.append(batch)
         if len(batches) == 1:
             return batches[0]
         return {key: torch.cat([batch[key] for batch in batches]) for key in batches[0]}
@@ -249,7 +266,16 @@ class ResRLDenseEpisodeReplayBuffer:
         self.storage.add_episode(dict(episode, steps=dict(steps, actions=actions)))
 
     def sample(self, batch_size) -> ReplayBufferSamples:
-        batch = self.storage.sample(batch_size)
+        return self._as_samples(self.storage.sample(batch_size))
+
+    def sample_with_metadata(self, batch_size):
+        """Return one aligned draw for both prediction and RL updates."""
+        batch = self.storage.sample(batch_size, with_metadata=True)
+        metadata = {key: batch[key] for key in ('task_id', 'valid_steps', 'success')}
+        return self._as_samples(batch), metadata
+
+    @staticmethod
+    def _as_samples(batch):
         # ResiduePolicy expects three contiguous, time-major flattened chunks.
         actions = torch.cat([chunk.flatten(1) for chunk in batch['actions'].chunk(3, dim=-1)], dim=1)
         # There is no collected BC plan beyond the Kitchen time limit.

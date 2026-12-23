@@ -26,6 +26,15 @@ class KitchenResRLTest(unittest.TestCase):
                 self.assertEqual((train.training_freq, train.learning_start, train.eval_freq), (5000, 5000, 10000))
                 self.assertEqual(train.num_steps * train.utd, 400000 * count)
 
+    def test_representation_update_frequencies(self):
+        OmegaConf.register_new_resolver('eval', eval, replace=True)
+        with hydra.initialize_config_dir(version_base=None, config_dir=str(Path('zprl/config').resolve())):
+            for mode, policy_freq in [('off', 2), ('td', 2), ('predict', 1)]:
+                cfg = hydra.compose(config_name='train_online_resrl_kitchen_workspace',
+                                    overrides=[f'res_policy.representation.mode={mode}'])
+                train = cfg.training
+                self.assertEqual((train.encoder_freq, train.policy_freq, train.target_freq), (1, policy_freq, 1))
+
     def test_cached_decisions_and_dense_bc_windows(self):
         class Encoder:
             device = torch.device('cpu')
@@ -81,9 +90,32 @@ class KitchenResRLTest(unittest.TestCase):
         torch.testing.assert_close(batch.next_observations, batch.observations + 10)
         torch.testing.assert_close(batch.actions[:, 2:], batch.observations.expand(-1, 4))
 
+    def test_window_metadata_uses_raw_rewards_and_global_ids_after_wraparound(self):
+        # gamma=0 hides every future reward from TD, but not from the success label.
+        replay = ResRLDenseEpisodeReplayBuffer(1, 5, 0., 'cpu', [2, 3], buffer_size=18)
+        for task_id, length, success in [(2, 2, False), (2, 8, True), (3, 8, False)]:
+            last = np.arange(length) == length - 1
+            steps = dict(obs_emb=(task_id * 100 + np.arange(length + 1, dtype=np.float32))[:, None],
+                         base_actions=np.zeros((length, 1)), res_actions=np.zeros((length, 1)),
+                         rewards=(last & success).astype(np.float32), terminated=last & success,
+                         truncated=last & (not success), rtg=np.zeros(length))
+            replay.add_episode(dict(steps=steps, task_id=task_id, episode_success=success))
+        with patch('torch.randint', return_value=torch.arange(8)):
+            batch, meta = replay.sample_with_metadata(16)
+            torch.testing.assert_close(batch, replay.sample(16))
+        self.assertEqual(meta['task_id'].tolist(), [2] * 8 + [3] * 8)
+        self.assertEqual(meta['valid_steps'].tolist(), [5, 5, 5, 5, 4, 3, 2, 1] * 2)
+        self.assertEqual(meta['success'].tolist(), [False] * 3 + [True] * 5 + [False] * 8)
+        self.assertEqual(batch.rewards.sum().item(), 1)
+        self.assertEqual(batch.dones.sum().item(), 10)
+        for key, value in meta.items():
+            self.assertEqual(value.device, batch.observations.device)
+            self.assertEqual(value.dtype, torch.bool if key == 'success' else torch.long)
+        torch.testing.assert_close(batch.next_observations[:, 0], batch.observations[:, 0] + meta['valid_steps'])
+
     @unittest.skipUnless(os.getenv('KITCHEN_ENV_TESTS') == '1', 'requires Kitchen EGL and base checkpoint')
     def test_real_rounds_and_checkpoint(self):
-        for mode in ('off', 'td'):
+        for mode in ('off', 'td', 'predict'):
             with self.subTest(mode=mode):
                 self._real_rounds_and_checkpoint(mode)
 
@@ -111,7 +143,8 @@ class KitchenResRLTest(unittest.TestCase):
                     self.assertEqual([r[f'info/task-{task_id}_{key}'] for r in records[1:]], expected)
             self.assertFalse(any(p.requires_grad for p in ws.policy.base_policy.parameters()))
             self.assertTrue(all(p.grad is None for p in ws.policy.base_policy.parameters()))
-            self.assertEqual(ws.res_policy.encoder is not None, mode == 'td')
+            self.assertEqual(ws.res_policy.encoder is not None, mode != 'off')
+            self.assertEqual('loss/encoder_dyn_grad_norm' in records[-1], mode == 'predict')
             self.assertEqual([r['info/chunk_step'] for r in records if 'test/mean_score' in r], [0, 8])
             self.assertFalse((Path(directory) / 'eval_step_6.json').exists())
             for step in (0, 8):
@@ -121,8 +154,12 @@ class KitchenResRLTest(unittest.TestCase):
             with ws.get_checkpoint_path('step_8').open('rb') as file:
                 payload = torch.load(file, map_location='cpu', pickle_module=dill)
             states = payload['state_dicts']
-            self.assertEqual(set(states), {'res_policy', 'q_optimizer', 'actor_optimizer', 'alpha_optimizer'})
-            for key, count in [('q_optimizer', 4), ('actor_optimizer', 2), ('alpha_optimizer', 2)]:
+            expected_keys = {'res_policy', 'q_optimizer', 'actor_optimizer', 'alpha_optimizer'}
+            if mode == 'predict':
+                expected_keys.add('encoder_optimizer')
+            self.assertEqual(set(states), expected_keys)
+            policy_steps = 4 if mode == 'predict' else 2
+            for key, count in [('q_optimizer', 4), ('actor_optimizer', policy_steps), ('alpha_optimizer', policy_steps)]:
                 self.assertEqual(next(iter(states[key]['state'].values()))['step'].item(), count)
             restored = type(ws)(payload['cfg'], output_dir=directory)
             policy = ws.res_policy
@@ -134,6 +171,9 @@ class KitchenResRLTest(unittest.TestCase):
             if mode == 'td':
                 for param in restored.res_policy.encoder.parameters():
                     self.assertEqual(restored.q_optimizer.state[param]['step'].item(), 4)
+            if mode == 'predict':
+                for param in restored.res_policy.prediction_parameters():
+                    self.assertEqual(restored.encoder_optimizer.state[param]['step'].item(), 4)
             inputs = torch.randn(2, policy.obs_dim + policy.action_dim, device=policy.device)
             with torch.no_grad():
                 restored.res_policy.eval()

@@ -17,7 +17,7 @@ res_policy:
   actor_input: obs_action
   hidden_dim: 512
   representation:
-    mode: "off"  # A: off, B: td
+    mode: "off"  # A: off, B: td, C: predict
     zs_dim: 256 # shared by zs and zsa
     za_dim: 64
     n_obs_steps: ${n_obs_steps}
@@ -46,6 +46,7 @@ training:
   q_lr: 1e-4
   max_grad_norm: 50.0
   policy_freq: 2
+  encoder_freq: 1  # C only. 1 shares each RL batch, 250 groups 250 prediction steps before each 250 Q steps.
   target_freq: 1
   res_scale: 0.05
   learning_start: ${training.training_freq}  # Collect one round with BC alone.
@@ -56,7 +57,7 @@ training:
   # Global chunks across all training workers, independent of task count.
   training_freq: 5000
   eval_freq: 10000
-  utd: 4.0
+  utd: 1.0
   tqdm_interval_sec: 1.0
 
 logging:
